@@ -315,10 +315,10 @@ async function p8() {
   );
   await click('//button[.//span[normalize-space()="Conversation history"]]');
   await until('saved history row ready', async () => {
-    const id = await find('//li/button[.//span[normalize-space()="Deterministic streaming test"]]');
+    const id = await find('//li//button[.//span[normalize-space()="Deterministic streaming test"]]');
     return call('GET', endpoint('/element/' + id + '/enabled'));
   });
-  await click('//li/button[.//span[normalize-space()="Deterministic streaming test"]]');
+  await click('//li//button[.//span[normalize-space()="Deterministic streaming test"]]');
   const restored = await until('history restored through production UI', async () => {
     const current = await snapshot();
     const rendered = await ui();
