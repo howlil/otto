@@ -36,7 +36,6 @@ use windows_sys::Win32::{
 };
 
 const WM_PREVIEW_COMMAND: u32 = WM_APP + 41;
-static PREVIEW_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 type ActionHandler = Arc<dyn Fn(QuickPreviewAction) + Send + Sync>;
 type ViewedAnswerSlot = Arc<Mutex<Option<String>>>;
@@ -45,6 +44,7 @@ pub struct QuickPreviewOverlay {
     sender: Sender<PreviewCommand>,
     thread_id: u32,
     viewed_answer: ViewedAnswerSlot,
+    visible: Arc<AtomicBool>,
 }
 
 impl QuickPreviewOverlay {
@@ -54,23 +54,24 @@ impl QuickPreviewOverlay {
     }
 
     pub fn start_with_handler(handler: ActionHandler) -> Self {
-        let (sender, receiver) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let viewed_answer = Arc::new(Mutex::new(None));
-        let thread_viewed = Arc::clone(&viewed_answer);
+        let ((sender, receiver), (ready_tx, ready_rx)) = (mpsc::channel(), mpsc::sync_channel(1));
+        let (viewed_answer, visible) =
+            (Arc::new(Mutex::new(None)), Arc::new(AtomicBool::new(false)));
+        let (thread_viewed, thread_visible) = (Arc::clone(&viewed_answer), Arc::clone(&visible));
         std::thread::spawn(move || {
-            run_preview_thread(receiver, ready_tx, thread_viewed, handler);
+            run_preview_thread(receiver, ready_tx, thread_viewed, thread_visible, handler);
         });
         let thread_id = ready_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0);
         Self {
             sender,
             thread_id,
             viewed_answer,
+            visible,
         }
     }
 
     pub fn is_visible(&self) -> bool {
-        PREVIEW_VISIBLE.load(Ordering::SeqCst)
+        self.visible.load(Ordering::SeqCst)
     }
 
     fn send_ack<T>(
@@ -155,14 +156,12 @@ impl QuickPreviewOverlay {
     pub fn open_follow_up_input(&self) {
         self.send(PreviewCommand::OpenFollowUpInput);
     }
-
     fn send(&self, command: PreviewCommand) {
         if self.thread_id != 0 && self.sender.send(command).is_ok() {
             unsafe { PostThreadMessageW(self.thread_id, WM_PREVIEW_COMMAND, 0, 0) };
         }
     }
 }
-
 impl Drop for QuickPreviewOverlay {
     fn drop(&mut self) {
         if self.thread_id != 0 {
@@ -170,22 +169,27 @@ impl Drop for QuickPreviewOverlay {
         }
     }
 }
-
 pub(super) struct WindowRuntime {
     pub(super) controller: QuickPreviewController,
     layout: LayoutMetrics,
     pub(super) fonts: Option<FontSet>,
     viewed_answer: ViewedAnswerSlot,
+    visible: Arc<AtomicBool>,
     action_handler: ActionHandler,
 }
 
 impl WindowRuntime {
-    fn new(viewed_answer: ViewedAnswerSlot, action_handler: ActionHandler) -> Self {
+    fn new(
+        viewed_answer: ViewedAnswerSlot,
+        visible: Arc<AtomicBool>,
+        action_handler: ActionHandler,
+    ) -> Self {
         Self {
             controller: QuickPreviewController::new(),
             layout: LayoutMetrics::default(),
             fonts: None,
             viewed_answer,
+            visible,
             action_handler,
         }
     }
@@ -217,7 +221,9 @@ fn sync_viewed_answer(rt: &WindowRuntime) {
 fn prepare_sync_plan(runtime: &mut WindowRuntime) -> WindowSyncPlan {
     sync_viewed_answer(runtime);
     let suppressed = runtime.controller.is_suppressed();
-    PREVIEW_VISIBLE.store(runtime.controller.visible && !suppressed, Ordering::SeqCst);
+    runtime
+        .visible
+        .store(runtime.controller.visible && !suppressed, Ordering::SeqCst);
     let capture_protected = runtime.controller.capture_protected;
     if !runtime.controller.visible || suppressed {
         return WindowSyncPlan::Hide { capture_protected };
@@ -378,6 +384,7 @@ fn run_preview_thread(
     receiver: Receiver<PreviewCommand>,
     ready: mpsc::SyncSender<u32>,
     viewed_answer: ViewedAnswerSlot,
+    visible: Arc<AtomicBool>,
     action_handler: ActionHandler,
 ) {
     let mut message: MSG = unsafe { std::mem::zeroed() };
@@ -387,7 +394,7 @@ fn run_preview_thread(
         return;
     };
     PREVIEW_RUNTIME.with(|slot| {
-        *slot.borrow_mut() = Some(WindowRuntime::new(viewed_answer, action_handler));
+        *slot.borrow_mut() = Some(WindowRuntime::new(viewed_answer, visible, action_handler));
     });
     let mut thread_state = PreviewThreadState::default();
     let mut quick_input = QuickInputState::new();
@@ -468,7 +475,11 @@ mod tests {
     };
 
     fn test_runtime() -> WindowRuntime {
-        WindowRuntime::new(Arc::new(Mutex::new(None)), Arc::new(|_| {}))
+        WindowRuntime::new(
+            Arc::new(Mutex::new(None)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_| {}),
+        )
     }
 
     #[test]
