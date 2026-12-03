@@ -126,10 +126,10 @@ impl AgentRuntime {
                 }
             });
         });
-        if let Ok(mut tasks) = self.rate_limit_tasks.lock() {
-            if let Some(previous) = tasks.insert(provider, handle) {
-                previous.abort();
-            }
+        if let Ok(mut tasks) = self.rate_limit_tasks.lock()
+            && let Some(previous) = tasks.insert(provider, handle)
+        {
+            previous.abort();
         }
     }
 

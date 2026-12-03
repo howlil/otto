@@ -143,7 +143,7 @@ fn to_rgba(source: &[u8], color_type: png::ColorType) -> Option<Vec<u8>> {
         png::ColorType::Rgba => Some(source.to_vec()),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity((source.len() / 3) * 4);
-            for chunk in source.chunks_exact(3) {
+            for chunk in source.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             Some(out)

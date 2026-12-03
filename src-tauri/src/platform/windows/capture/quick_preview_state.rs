@@ -164,10 +164,7 @@ impl QuickPreviewController {
 
     pub fn on_toggle(&mut self, cursor: (i32, i32)) -> PreviewTransition {
         if self.is_suppressed() {
-            return self
-                .visible
-                .then(|| self.hide_and_dismiss())
-                .unwrap_or_default();
+            return self.hide_if(true);
         }
         if self.visible {
             return self.hide_and_dismiss();

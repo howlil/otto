@@ -241,7 +241,9 @@ fn capture_pixels(
 pub(super) fn is_blank_black_frame(pixels: &[u8]) -> bool {
     pixels.is_empty()
         || pixels
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
 }
 
