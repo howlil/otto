@@ -15,7 +15,7 @@ function Heading({ title, help, icon }: { title: string; help?: string; icon?: I
           {title}
         </Text>
         {help && (
-          <Text as="small" variant="meta" className="mt-0.5 block text-otto-label-muted">
+          <Text as="small" variant="meta" className="mt-0.5 block text-otto-text-tertiary">
             {help}
           </Text>
         )}
@@ -93,7 +93,7 @@ export function SettingBlock({
             as={htmlFor ? "label" : "span"}
             variant="label"
             htmlFor={htmlFor}
-            className="text-otto-text-secondary"
+            className="text-otto-text-bright"
           >
             {title}
           </Text>
@@ -101,11 +101,84 @@ export function SettingBlock({
         {action}
       </div>
       {help && (
-        <Text as="small" variant="meta" className="mb-2 block text-otto-label-muted">
+        <Text as="small" variant="meta" className="mb-2 block text-otto-text-tertiary">
           {help}
         </Text>
       )}
       {children}
+    </section>
+  );
+}
+
+export function SettingsHeader({
+  title,
+  description,
+  action,
+}: {
+  title: string;
+  description?: string;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="mb-3 flex items-start justify-between gap-3">
+      <div className="min-w-0">
+        <Text as="h2" variant="title" className="text-otto-text">
+          {title}
+        </Text>
+        {description && (
+          <Text as="p" variant="meta" className="mt-0.5 text-otto-text-tertiary">
+            {description}
+          </Text>
+        )}
+      </div>
+      {action && <div className="shrink-0">{action}</div>}
+    </div>
+  );
+}
+
+export function SettingCard({
+  title,
+  help,
+  icon,
+  action,
+  divided,
+  children,
+}: {
+  title?: string;
+  help?: string;
+  icon?: IconName;
+  action?: ReactNode;
+  divided?: boolean;
+  children: ReactNode;
+}) {
+  const hasHeader = Boolean(title || action || help);
+  return (
+    <section className="min-w-0 rounded-otto-card border border-otto-line-soft bg-otto-control/40 px-3 py-2.5">
+      {hasHeader && (
+        <div className="mb-2">
+          <div className="flex min-h-6 items-center justify-between gap-2">
+            <span className="flex min-w-0 items-center gap-2">
+              {icon && (
+                <span className="flex size-4 shrink-0 items-center justify-center text-otto-text-tertiary">
+                  <Icon name={icon} size={14} />
+                </span>
+              )}
+              {title && (
+                <Text as="h3" variant="label" className="text-otto-text-bright">
+                  {title}
+                </Text>
+              )}
+            </span>
+            {action && <span className="shrink-0">{action}</span>}
+          </div>
+          {help && (
+            <Text as="p" variant="meta" className="mt-0.5 text-otto-text-tertiary">
+              {help}
+            </Text>
+          )}
+        </div>
+      )}
+      <div className={divided ? "divide-y divide-otto-line-soft/70" : ""}>{children}</div>
     </section>
   );
 }

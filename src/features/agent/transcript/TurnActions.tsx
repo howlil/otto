@@ -1,4 +1,4 @@
-import type { LearningMode } from "../../../platform/tauri";
+import type { InsertFormat, LearningMode } from "../../../platform/tauri";
 import { Icon, Text } from "../../../shared/ui";
 import type { LatencyDisplay } from "../settings/model-picker";
 import { CopyAnswerButton } from "./content/CopyAnswerButton";
@@ -40,14 +40,39 @@ export const LEARNING_FOLLOWUP_CHIPS: readonly LearningFollowupChip[] = [
   },
 ];
 
+function FollowupChipRow({
+  onFollowupChip,
+}: {
+  onFollowupChip: (mode: LearningMode, prompt: string) => Promise<void>;
+}) {
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {LEARNING_FOLLOWUP_CHIPS.map((chip) => (
+        <button
+          key={chip.id}
+          type="button"
+          onClick={() => void onFollowupChip(chip.mode, chip.prompt)}
+          className="rounded-full border border-otto-line-soft bg-otto-control px-2.5 py-1 text-otto-xs text-otto-text-secondary transition-colors duration-150 hover:border-otto-line-hover hover:bg-otto-control-hover hover:text-otto-text"
+        >
+          {chip.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function AssistantTurnActions({
   text,
   isLatest,
   stoppedPartial,
   canAct,
+  busy = false,
   showFollowupChips,
   latency,
+  insertTargetAppName,
+  getInsertTargetTitle,
   onInsert,
+  onContinue,
   onRetry,
   onFollowupChip,
 }: {
@@ -55,12 +80,17 @@ export function AssistantTurnActions({
   isLatest: boolean;
   stoppedPartial: boolean;
   canAct: boolean;
+  busy?: boolean;
   showFollowupChips: boolean;
   latency?: LatencyDisplay | null;
-  onInsert?: (value: string) => Promise<void>;
+  insertTargetAppName?: string | null;
+  getInsertTargetTitle?: () => Promise<string | null>;
+  onInsert?: (value: string, format?: InsertFormat) => Promise<boolean> | Promise<void>;
+  onContinue?: () => void;
   onRetry?: () => Promise<void>;
   onFollowupChip?: (mode: LearningMode, prompt: string) => Promise<void>;
 }) {
+  const hasText = text.trim().length > 0;
   return (
     <div className="mt-1 flex flex-col gap-1.5">
       <div className="flex flex-wrap items-center gap-[9px]">
@@ -74,7 +104,26 @@ export function AssistantTurnActions({
           </Text>
         )}
         <CopyAnswerButton value={text} label="Copy" />
-        {!stoppedPartial && onInsert && <InsertAnswerButton value={text} onInsert={onInsert} />}
+        {hasText && onInsert && (
+          <InsertAnswerButton
+            value={text}
+            onInsert={onInsert}
+            targetAppName={insertTargetAppName}
+            getTargetTitle={getInsertTargetTitle}
+          />
+        )}
+        {stoppedPartial && onContinue && (
+          <button
+            type="button"
+            disabled={busy || !canAct}
+            onClick={() => void onContinue()}
+            title="Continue generating from where Otto stopped"
+            className="inline-flex min-h-7 items-center gap-1.5 border-0 bg-transparent px-0 py-[5px] text-otto-xs text-otto-text-bright hover:text-otto-text disabled:cursor-not-allowed disabled:opacity-45 motion-safe:transition-[color,transform] motion-safe:duration-150 motion-safe:ease-otto motion-safe:active:scale-[0.97]"
+          >
+            <Icon name="play" size={12} />
+            Continue
+          </button>
+        )}
         {isLatest && canAct && onRetry && (
           <button
             type="button"
@@ -97,20 +146,7 @@ export function AssistantTurnActions({
           </Text>
         )}
       </div>
-      {showFollowupChips && onFollowupChip && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          {LEARNING_FOLLOWUP_CHIPS.map((chip) => (
-            <button
-              key={chip.id}
-              type="button"
-              onClick={() => void onFollowupChip(chip.mode, chip.prompt)}
-              className="rounded-full border border-otto-line-soft bg-otto-control px-2.5 py-1 text-otto-xs text-otto-text-secondary transition-colors duration-150 hover:border-otto-line-hover hover:bg-otto-control-hover hover:text-otto-text"
-            >
-              {chip.label}
-            </button>
-          ))}
-        </div>
-      )}
+      {showFollowupChips && onFollowupChip && <FollowupChipRow onFollowupChip={onFollowupChip} />}
     </div>
   );
 }

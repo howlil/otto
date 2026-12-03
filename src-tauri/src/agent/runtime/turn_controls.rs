@@ -4,8 +4,8 @@ use super::{
     session::wait_for_terminal_run,
 };
 use crate::agent::{
-    AcceptedRun, AgentRuntime, Control, ModelSelection, PermissionDecision, ProviderId, RunPhase,
-    model::default_workspace_path, mutate,
+    AcceptedRun, AgentRuntime, CaptureSnapshot, Control, MARKER_CLEAR_NOTICE, ModelSelection,
+    PermissionDecision, ProviderId, RunPhase, model::default_workspace_path, mutate,
 };
 use serde::Deserialize;
 
@@ -51,7 +51,9 @@ impl AgentRuntime {
             .iter()
             .rposition(|message| message.role == "user")
             .ok_or("There is no previous question to retry.")?;
-        let text = current.messages[last_user_idx].text.clone();
+        let target = &current.messages[last_user_idx];
+        let prior_ctx = self.turn_context_for(&target.id).unwrap_or_default();
+        let text = target.text.clone();
         self.ask_with_context(TurnRequest {
             text,
             cwd: default_workspace_path().to_string_lossy().into_owned(),
@@ -60,8 +62,10 @@ impl AgentRuntime {
                 model,
                 thinking_effort,
             },
-            capture: None,
-            selected_text: None,
+            capture: prior_ctx.image,
+            selected_text: prior_ctx.selected_text,
+            extra_context: prior_ctx.extra_context,
+            attachments: prior_ctx.attachments,
             guidance,
             truncate_messages_to: Some(last_user_idx),
             consume_staged: false,
@@ -91,6 +95,7 @@ impl AgentRuntime {
             .iter()
             .position(|message| message.id == message_id && message.role == "user")
             .ok_or("Selected prompt is no longer in this conversation.")?;
+        let prior_ctx = self.turn_context_for(&message_id).unwrap_or_default();
         self.ask_with_context(TurnRequest {
             text,
             cwd: default_workspace_path().to_string_lossy().into_owned(),
@@ -99,8 +104,10 @@ impl AgentRuntime {
                 model,
                 thinking_effort,
             },
-            capture: None,
-            selected_text: None,
+            capture: prior_ctx.image,
+            selected_text: prior_ctx.selected_text,
+            extra_context: prior_ctx.extra_context,
+            attachments: prior_ctx.attachments,
             guidance,
             truncate_messages_to: Some(target_idx),
             consume_staged: false,
@@ -117,6 +124,7 @@ impl AgentRuntime {
         mode: Option<String>,
         profile: Option<AssistantProfile>,
     ) -> Result<String, String> {
+        self.ensure_not_restricted()?;
         let text = validate_prompt(&text)?;
         let guidance = self.resolve_guidance(mode, profile)?;
         let selected = ProviderId::parse(&provider).ok_or("Selected provider is unavailable.")?;
@@ -186,6 +194,7 @@ impl AgentRuntime {
     }
 
     pub async fn respond_permission(&self, request_id: String, allow: bool) -> Result<(), String> {
+        self.ensure_not_restricted()?;
         let request_id = request_id.trim().to_owned();
         if request_id.is_empty() {
             return Err("Permission request ID is required.".into());
@@ -224,6 +233,54 @@ impl AgentRuntime {
             request_id,
             decision,
         });
+        Ok(())
+    }
+
+    pub async fn stop(&self) -> Result<(), String> {
+        let guard = self.control.lock().await;
+        let status = self.snapshot().status;
+        if status == RunPhase::Stopping {
+            return Ok(());
+        }
+        if !matches!(status, RunPhase::Starting | RunPhase::Streaming) {
+            return Err("No active agent turn.".into());
+        }
+        self.drop_queued_followup();
+        if status == RunPhase::Starting && self.cancel_run_readiness() {
+            let run_id = self.snapshot().run_id;
+            let clear_failed = self
+                .recovery
+                .as_ref()
+                .is_some_and(|marker| marker.clear_if(run_id).is_err());
+            mutate(&self.updates, |state| {
+                if state.run_id == run_id && state.status == RunPhase::Starting {
+                    state.status = RunPhase::Stopped;
+                    let staged = state.capture.staged.take();
+                    let staged_items = std::mem::take(&mut state.capture.staged_items);
+                    state.capture = CaptureSnapshot {
+                        staged,
+                        staged_items,
+                        ..CaptureSnapshot::default()
+                    };
+                    if clear_failed {
+                        state.error = Some(MARKER_CLEAR_NOTICE.into());
+                    }
+                }
+            });
+            return Ok(());
+        }
+        let sender = guard.as_ref().ok_or("No active agent process.")?;
+        let permit = sender
+            .try_reserve()
+            .map_err(|_| "Agent is busy; retry Stop.".to_string())?;
+
+        mutate(&self.updates, |s| {
+            if matches!(s.status, RunPhase::Starting | RunPhase::Streaming) {
+                s.status = RunPhase::Stopping;
+                s.pending_permission = None;
+            }
+        });
+        permit.send(Control::Stop);
         Ok(())
     }
 
@@ -277,6 +334,8 @@ impl AgentRuntime {
                 selection: queued.selection,
                 capture: None,
                 selected_text: None,
+                extra_context: None,
+                attachments: Vec::new(),
                 guidance: queued.guidance,
                 truncate_messages_to: None,
                 consume_staged: false,
@@ -293,7 +352,7 @@ impl AgentRuntime {
     }
 }
 
-fn ensure_turn_editable(current: &crate::agent::Snapshot) -> Result<(), String> {
+pub(super) fn ensure_turn_editable(current: &crate::agent::Snapshot) -> Result<(), String> {
     if matches!(
         current.status,
         RunPhase::Starting | RunPhase::Streaming | RunPhase::Stopping

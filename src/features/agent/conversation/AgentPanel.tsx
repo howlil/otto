@@ -1,15 +1,10 @@
-import { lazy, Suspense, useEffect, useRef, useState, type RefObject } from "react";
-import { AgentHeader, type AgentHeaderView } from "./AgentHeader";
-import { AgentPopoverFitProvider, usePanelMeasuredHeight } from "./popover-fit";
-import { AgentTranscript } from "../transcript/AgentTranscript";
+import { useRef, useState, type RefObject } from "react";
 import { resolveRateLimits } from "../model/rate-limits";
 import type { AgentPanelModel } from "../model/view-model";
-import type { CaptureSource } from "../../../platform/tauri";
-import { TransitionContent } from "../../../shared/ui";
-
-const LazyHistory = lazy(() =>
-  import("../history/History").then((module) => ({ default: module.History })),
-);
+import { AgentHeader, type AgentHeaderView } from "./AgentHeader";
+import { PanelBody } from "./PanelBody";
+import { AgentPopoverFitProvider, usePanelMeasuredHeight } from "./popover-fit";
+import { useAgentPanelHistory } from "./useAgentPanelHistory";
 
 type Props = {
   agent: AgentPanelModel;
@@ -22,80 +17,22 @@ type Props = {
   compactCircle?: boolean;
   compactStyleLocked?: boolean;
   onToggleCompactStyle?: () => void;
+  showTempPin?: boolean;
+  tempPinned?: boolean;
+  onToggleTempPin?: () => void;
 };
 
-function toCaptureError(error: unknown, fallback: string): string {
-  if (typeof error === "string") return error;
-  if (error instanceof Error) return error.message;
-  return fallback;
-}
-
-function usePanelCaptureHandlers(agent: AgentPanelModel) {
-  const [captureActionError, setCaptureActionError] = useState<string | null>(null);
-
-  const onCapture = () => {
-    setCaptureActionError(null);
-    void agent
-      .captureNow()
-      .catch((err: unknown) =>
-        setCaptureActionError(toCaptureError(err, "Screen capture is unavailable.")),
-      );
-  };
-
-  const onCaptureSource = (nextSource: Exclude<CaptureSource, "selectedText">) => {
-    setCaptureActionError(null);
-    void agent.capture?.selectSource?.(nextSource);
-    void agent
-      .captureNow(nextSource)
-      .catch((err: unknown) =>
-        setCaptureActionError(toCaptureError(err, "Screen capture is unavailable.")),
-      );
-  };
-
-  const onStageImage = (file: File) => {
-    setCaptureActionError(null);
-    if (!agent.readiness.imageTransport) {
-      setCaptureActionError(
-        "The selected AI engine only accepts text. Switch to an image-capable engine or use Selected text capture.",
-      );
-      return;
-    }
-    void agent
-      .stageImage?.(file, file.name ? `Pasted image · ${file.name}` : "Pasted image")
-      .catch((err: unknown) =>
-        setCaptureActionError(toCaptureError(err, "Could not attach image.")),
-      );
-  };
-
-  return { captureActionError, onCapture, onCaptureSource, onStageImage };
-}
-
-export function AgentPanel({
-  agent,
-  settingsButtonRef,
-  onSettings,
-  onConfigureCapture,
-  eventMotion,
-  onMeasured,
-  reducedMotion,
-  compactCircle,
-  compactStyleLocked,
-  onToggleCompactStyle,
-}: Props) {
+export function AgentPanel(props: Props) {
+  const { agent, settingsButtonRef, onSettings, eventMotion, onMeasured } = props;
   const { snapshot, provider, busy, captureBusy, newSession } = agent;
-  const captureHandlers = usePanelCaptureHandlers(agent);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const nav = useAgentPanelHistory(agent, historyOpen, setHistoryOpen);
   const view: AgentHeaderView = historyOpen ? "history" : "chat";
   const panelRef = useRef<HTMLElement>(null);
   const { onContentMeasured, onOverlayHeightChange } = usePanelMeasuredHeight(
     historyOpen,
     onMeasured,
   );
-
-  useEffect(() => {
-    if (historyOpen) void agent.history.refresh();
-  }, [historyOpen, agent.history.refresh]);
-
   return (
     <AgentPopoverFitProvider panelRef={panelRef} onOverlayHeightChange={onOverlayHeightChange}>
       <section
@@ -117,9 +54,12 @@ export function AgentPanel({
           onHistory={() => setHistoryOpen(true)}
           onNewSession={() => void newSession()}
           gearRef={settingsButtonRef}
-          compactCircle={compactCircle}
-          compactStyleLocked={compactStyleLocked}
-          onToggleCompactStyle={onToggleCompactStyle}
+          compactCircle={props.compactCircle}
+          compactStyleLocked={props.compactStyleLocked}
+          onToggleCompactStyle={props.onToggleCompactStyle}
+          showTempPin={props.showTempPin}
+          tempPinned={props.tempPinned}
+          onToggleTempPin={props.onToggleTempPin}
           runtimeSwitcher={{
             providers: agent.providers,
             readiness: agent.readiness,
@@ -133,37 +73,15 @@ export function AgentPanel({
             onOpenSettings: onSettings,
           }}
         />
-        <TransitionContent
-          transitionKey={`agent-${view}`}
-          direction={view === "chat" ? "back" : "forward"}
-          reducedMotion={reducedMotion}
-          className="min-h-0 flex-1"
-        >
-          {view === "history" ? (
-            <Suspense fallback={null}>
-              <LazyHistory
-                history={agent.history}
-                activeConversationId={snapshot.messages.length > 0 ? snapshot.conversationId : null}
-                busy={busy || captureBusy}
-                onDone={() => setHistoryOpen(false)}
-                onMeasured={onMeasured}
-              />
-            </Suspense>
-          ) : (
-            <AgentTranscript
-              agent={agent}
-              captureSource={agent.capture?.source ?? "window"}
-              onInsert={agent.insertText}
-              captureActionError={captureHandlers.captureActionError}
-              onMeasured={onContentMeasured}
-              onCapture={captureHandlers.onCapture}
-              onCaptureSource={captureHandlers.onCaptureSource}
-              onStageImage={captureHandlers.onStageImage}
-              onConfigureCapture={onConfigureCapture}
-              reducedMotion={reducedMotion}
-            />
-          )}
-        </TransitionContent>
+        <PanelBody
+          agent={agent}
+          view={view}
+          nav={nav}
+          reducedMotion={props.reducedMotion}
+          onConfigureCapture={props.onConfigureCapture}
+          onMeasured={onMeasured}
+          onContentMeasured={onContentMeasured}
+        />
       </section>
     </AgentPopoverFitProvider>
   );

@@ -158,10 +158,10 @@ describe("Agent readiness surfaced through the rendered chat", () => {
         locked={false}
       />,
     );
-    expect(screen.queryByText(/Install the engine on this PC/)).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Not installed (1)" }));
+    expect(screen.queryByText(/Install any supported tool on this PC/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "More supported engines (1)" }));
     expect(screen.getByRole("button", { name: /^OpenCode/ })).toBeTruthy();
-    expect(screen.getByText(/Install the engine on this PC/)).toBeTruthy();
+    expect(screen.getByText(/Install any supported tool on this PC/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     expect(refreshes).toBe(1);
   });
@@ -297,6 +297,7 @@ describe("Agent compact capsule state", () => {
         busy={false}
       />,
     );
+    fireEvent.click(screen.getByRole("button", { name: /Current session usage/ }));
     expect(screen.getByText("1.5K")).toBeTruthy();
   });
 
@@ -471,6 +472,7 @@ describe("Agent compact capsule state", () => {
         busy={false}
       />,
     );
+    fireEvent.click(screen.getByRole("button", { name: /Current session usage/ }));
     expect(screen.getByText("1.5K")).toBeTruthy();
     expect(screen.queryByText("Unavailable")).toBeNull();
     expect(screen.queryByRole("progressbar")).toBeNull();
@@ -676,6 +678,7 @@ describe("Agent compact capsule state", () => {
         onRetry={() => {}}
       />,
     );
+    fireEvent.click(screen.getByRole("button", { name: /Current session usage/ }));
     expect(screen.getByText("Usage limits")).toBeTruthy();
     expect(screen.getByText("5h limit")).toBeTruthy();
     expect(screen.getByText("15% left")).toBeTruthy();

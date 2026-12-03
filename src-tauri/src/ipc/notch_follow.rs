@@ -82,6 +82,9 @@ pub fn follow(
     hwnd: isize,
     presence: crate::platform::windows::otto_os::Presence,
 ) -> bool {
+    if super::lifecycle::is_restricted(app) || super::overlay::is_ui_hidden(app) {
+        return false;
+    }
     if crate::platform::windows::otto_os::pointer_pressed() {
         return true;
     }

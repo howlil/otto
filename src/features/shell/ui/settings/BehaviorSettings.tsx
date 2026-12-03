@@ -1,36 +1,22 @@
-import { SettingRow, ShortcutRecorder, StatusMessage, Toggle } from "../../../../shared/ui";
+import {
+  SettingCard,
+  SettingRow,
+  ShortcutRecorder,
+  StatusMessage,
+  Toggle,
+} from "../../../../shared/ui";
 import { useShortcutControls } from "../../hooks/useShortcutControls";
 import type { Preferences } from "../../model/preferences";
 import { DEFAULT_SHELL_SHORTCUT, recordShellShortcut } from "../../model/shortcut-keys";
 
-export function BehaviorSettings({
-  prefs,
-  change,
-}: {
-  prefs: Preferences;
-  change: (patch: Partial<Preferences>) => void;
-}) {
+function ShellShortcutRow() {
   const { shortcut, message, busy, save, available } = useShortcutControls();
   return (
-    <div className="space-y-1">
-      <Toggle
-        icon="behavior"
-        title="Expand on hover"
-        titleHint="Point at Otto to preview the composer"
-        checked={prefs.hoverExpand}
-        onChange={(hoverExpand) => change({ hoverExpand })}
-      />
-      <Toggle
-        icon="pin"
-        title="Keep expanded"
-        titleHint="Stay open when you click elsewhere"
-        checked={!prefs.clickOutside}
-        onChange={(keepExpanded) => change({ clickOutside: !keepExpanded })}
-      />
+    <div>
       <SettingRow
         icon="keyboard"
         title="Open / close shortcut"
-        titleHint="Expand or collapse Otto from any app"
+        help="Expand or collapse Otto from any app"
         htmlFor="otto-shell-shortcut"
       >
         <ShortcutRecorder
@@ -49,4 +35,40 @@ export function BehaviorSettings({
       )}
     </div>
   );
+}
+
+export function BehaviorSettings({
+  prefs,
+  change,
+  showShortcut = true,
+  embedded = false,
+}: {
+  prefs: Preferences;
+  change: (patch: Partial<Preferences>) => void;
+  showShortcut?: boolean;
+  embedded?: boolean;
+}) {
+  const content = (
+    <>
+      <Toggle
+        icon="behavior"
+        title="Expand on hover"
+        help="Preview Otto when you point at the notch"
+        checked={prefs.hoverExpand}
+        onChange={(hoverExpand) => change({ hoverExpand })}
+      />
+      <Toggle
+        icon="pin"
+        title="Keep expanded"
+        help="Stay open when you click another app"
+        checked={!prefs.clickOutside}
+        onChange={(keepExpanded) => change({ clickOutside: !keepExpanded })}
+      />
+      {showShortcut && <ShellShortcutRow />}
+    </>
+  );
+  if (embedded) {
+    return <div className="divide-y divide-otto-line-soft/70">{content}</div>;
+  }
+  return <SettingCard divided>{content}</SettingCard>;
 }

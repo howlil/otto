@@ -4,11 +4,10 @@ import type {
   AgentSnapshot,
   ProviderReadiness,
 } from "../../../platform/tauri";
-import { Icon, IconButton, Text } from "../../../shared/ui";
+import { Icon, IconButton, SettingCard, Text } from "../../../shared/ui";
 import { resolveRateLimits } from "../model/rate-limits";
-import { ModelContextUsage } from "./ModelContextUsage";
 import { ModelPicker } from "./ModelPicker";
-import { ProviderRateLimits } from "./ProviderRateLimits";
+import { SessionUsageDisclosure } from "./SessionUsageDisclosure";
 import { ThinkingEffortField } from "./ThinkingEffortField";
 import { modelMetadata, resolveSelectedEffort, resolveThinkingEfforts } from "./model-usage";
 
@@ -140,36 +139,38 @@ export function ModelUsageSettings({
   const selectedEffort = resolveSelectedEffort(readiness, selectedOption, thinkingEffort, efforts);
   const metadata = modelMetadata(selectedOption, observedUsage?.modelContextWindow);
   return (
-    <section aria-labelledby="otto-model-usage-title" className="space-y-4">
+    <section aria-labelledby="otto-model-usage-title" className="space-y-3">
       <h2 id="otto-model-usage-title" className="sr-only">
         Model and context usage
       </h2>
-      <div className="space-y-4">
-        <ModelSection
-          readinessStatus={readiness.status}
-          refreshing={refreshing}
-          models={readiness.models}
-          pinnedModels={pinnedModels}
-          value={selectedModel}
-          observedModel={snapshot.model}
-          metadata={metadata}
-          busy={busy}
-          onChange={setModel}
-          onTogglePin={onTogglePinModel}
-          onRetry={onRetry}
-        />
-        <ThinkingEffortField
-          efforts={efforts}
-          value={selectedEffort}
-          busy={busy}
-          onChange={setThinkingEffort}
-        />
-      </div>
-      <ModelContextUsage
+      <SettingCard title="Model & depth" icon="cpu">
+        <div className="space-y-3.5">
+          <ModelSection
+            readinessStatus={readiness.status}
+            refreshing={refreshing}
+            models={readiness.models}
+            pinnedModels={pinnedModels}
+            value={selectedModel}
+            observedModel={snapshot.model}
+            metadata={metadata}
+            busy={busy}
+            onChange={setModel}
+            onTogglePin={onTogglePinModel}
+            onRetry={onRetry}
+          />
+          <ThinkingEffortField
+            efforts={efforts}
+            value={selectedEffort}
+            busy={busy}
+            onChange={setThinkingEffort}
+          />
+        </div>
+      </SettingCard>
+      <SessionUsageDisclosure
         usage={observedUsage}
         fallbackContextWindow={selectedOption?.contextWindow}
+        rateLimits={rateLimits}
       />
-      <ProviderRateLimits rateLimits={rateLimits} />
     </section>
   );
 }

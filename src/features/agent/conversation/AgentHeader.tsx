@@ -5,6 +5,27 @@ import { EngineQuickSwitcher, type HeaderRuntimeSwitcher } from "./EngineQuickSw
 
 export type AgentHeaderView = "chat" | "history";
 
+export type AgentHeaderProps = {
+  view: AgentHeaderView;
+  provider: AgentProvider;
+  model: string | null;
+  thinkingEffort: string | null;
+  hasThread: boolean;
+  resetBusy: boolean;
+  onBack: () => void;
+  onSettings: () => void;
+  onHistory: () => void;
+  onNewSession: () => void;
+  gearRef: RefObject<HTMLButtonElement | null>;
+  runtimeSwitcher?: HeaderRuntimeSwitcher;
+  compactCircle?: boolean;
+  compactStyleLocked?: boolean;
+  onToggleCompactStyle?: () => void;
+  showTempPin?: boolean;
+  tempPinned?: boolean;
+  onToggleTempPin?: () => void;
+};
+
 export function AgentHeader({
   view,
   provider,
@@ -21,23 +42,10 @@ export function AgentHeader({
   compactCircle,
   compactStyleLocked,
   onToggleCompactStyle,
-}: {
-  view: AgentHeaderView;
-  provider: AgentProvider;
-  model: string | null;
-  thinkingEffort: string | null;
-  hasThread: boolean;
-  resetBusy: boolean;
-  onBack: () => void;
-  onSettings: () => void;
-  onHistory: () => void;
-  onNewSession: () => void;
-  gearRef: RefObject<HTMLButtonElement | null>;
-  runtimeSwitcher?: HeaderRuntimeSwitcher;
-  compactCircle?: boolean;
-  compactStyleLocked?: boolean;
-  onToggleCompactStyle?: () => void;
-}) {
+  showTempPin,
+  tempPinned,
+  onToggleTempPin,
+}: AgentHeaderProps) {
   const back = useRef<HTMLButtonElement>(null);
   const historyButton = useRef<HTMLButtonElement>(null);
   const previousView = useRef(view);
@@ -78,6 +86,9 @@ export function AgentHeader({
           compactCircle={compactCircle}
           compactStyleLocked={compactStyleLocked}
           onToggleCompactStyle={onToggleCompactStyle}
+          showTempPin={showTempPin}
+          tempPinned={tempPinned}
+          onToggleTempPin={onToggleTempPin}
         />
       )}
     </header>

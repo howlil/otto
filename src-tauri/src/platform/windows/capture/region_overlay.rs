@@ -16,23 +16,30 @@ use windows_sys::Win32::{
         },
         Gdi::{
             BeginPaint, CombineRgn, CreateRectRgn, CreateSolidBrush, DeleteObject, EndPaint,
-            FrameRect, InvalidateRect, PAINTSTRUCT, RGN_DIFF, SetWindowRgn, UpdateWindow,
+            FillRect, FrameRect, InvalidateRect, PAINTSTRUCT, RGN_DIFF, RGN_OR, SetWindowRgn,
+            UpdateWindow,
         },
     },
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Controls::SetWindowTheme,
         WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, GetClientRect, GetWindowDisplayAffinity, HWND_TOPMOST,
-            IsWindowVisible, LWA_ALPHA, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-            SWP_NOOWNERZORDER, SWP_NOREDRAW, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
-            SetWindowPos, ShowWindow, UnregisterClassW, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            CreateWindowExW, DestroyWindow, GWLP_USERDATA, GetClientRect, GetWindowDisplayAffinity,
+            GetWindowLongPtrW, HWND_TOPMOST, IsWindowVisible, LWA_ALPHA, RegisterClassW, SW_HIDE,
+            SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_NOSIZE,
+            SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, UnregisterClassW, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
             WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
 
 const BORDER_PX: i32 = 2;
+const CROSSHAIR_SIZE: i32 = 24;
+const CROSSHAIR_ARM_START: i32 = 10;
+const CROSSHAIR_ARM_END: i32 = 14;
+const OVERLAY_MODE_BORDER: isize = 0;
+const OVERLAY_MODE_CROSSHAIR: isize = 1;
 const EXCLUDE_FROM_CAPTURE: u32 = 0x11;
 const OVERLAY_ALPHA: u8 = 235;
 const OUTER_BORDER_COLOR: u32 = 0x0014_1110;
@@ -201,9 +208,81 @@ fn apply_hollow_region(hwnd: HWND, width: i32, height: i32, redraw: i32) {
     }
 }
 
+fn apply_crosshair_region(hwnd: HWND, redraw: i32) {
+    unsafe {
+        let horizontal = CreateRectRgn(0, CROSSHAIR_ARM_START, CROSSHAIR_SIZE, CROSSHAIR_ARM_END);
+        if horizontal.is_null() {
+            return;
+        }
+        let vertical = CreateRectRgn(CROSSHAIR_ARM_START, 0, CROSSHAIR_ARM_END, CROSSHAIR_SIZE);
+        if !vertical.is_null() {
+            CombineRgn(horizontal, horizontal, vertical, RGN_OR);
+            DeleteObject(vertical as _);
+        }
+        let center = CreateRectRgn(
+            CROSSHAIR_ARM_START,
+            CROSSHAIR_ARM_START,
+            CROSSHAIR_ARM_END,
+            CROSSHAIR_ARM_END,
+        );
+        if !center.is_null() {
+            CombineRgn(horizontal, horizontal, center, RGN_DIFF);
+            DeleteObject(center as _);
+        }
+        if SetWindowRgn(hwnd, horizontal, redraw) == 0 {
+            DeleteObject(horizontal as _);
+        }
+    }
+}
+
+pub(super) fn show_overlay_crosshair(hwnd: HWND, x: i32, y: i32) -> bool {
+    let left = x.saturating_sub(CROSSHAIR_SIZE / 2);
+    let top = y.saturating_sub(CROSSHAIR_SIZE / 2);
+    let already_visible = unsafe { IsWindowVisible(hwnd) != 0 };
+    let previous_mode = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if already_visible && previous_mode == OVERLAY_MODE_CROSSHAIR {
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                left,
+                top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+        return true;
+    }
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, OVERLAY_MODE_CROSSHAIR);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            left,
+            top,
+            CROSSHAIR_SIZE,
+            CROSSHAIR_SIZE,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOREDRAW,
+        );
+    }
+    apply_crosshair_region(hwnd, i32::from(already_visible));
+    unsafe {
+        if !already_visible {
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        InvalidateRect(hwnd, null(), 0);
+        UpdateWindow(hwnd);
+    }
+    true
+}
+
 pub(super) fn show_overlay_rect(hwnd: HWND, rect: RegionRect) -> bool {
     let width = rect.width();
     let height = rect.height();
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, OVERLAY_MODE_BORDER);
+    }
     if width < 2 || height < 2 {
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
@@ -233,7 +312,72 @@ pub(super) fn show_overlay_rect(hwnd: HWND, rect: RegionRect) -> bool {
     true
 }
 
-pub(super) fn paint_border(hwnd: HWND) {
+fn paint_crosshair(hwnd: HWND) {
+    let arms = [
+        RECT {
+            left: 0,
+            top: CROSSHAIR_ARM_START,
+            right: CROSSHAIR_ARM_START,
+            bottom: CROSSHAIR_ARM_END,
+        },
+        RECT {
+            left: CROSSHAIR_ARM_END,
+            top: CROSSHAIR_ARM_START,
+            right: CROSSHAIR_SIZE,
+            bottom: CROSSHAIR_ARM_END,
+        },
+        RECT {
+            left: CROSSHAIR_ARM_START,
+            top: 0,
+            right: CROSSHAIR_ARM_END,
+            bottom: CROSSHAIR_ARM_START,
+        },
+        RECT {
+            left: CROSSHAIR_ARM_START,
+            top: CROSSHAIR_ARM_END,
+            right: CROSSHAIR_ARM_END,
+            bottom: CROSSHAIR_SIZE,
+        },
+    ];
+    unsafe {
+        let mut paint: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut paint);
+        if !hdc.is_null() {
+            let outer = CreateSolidBrush(OUTER_BORDER_COLOR);
+            let inner = CreateSolidBrush(INNER_BORDER_COLOR);
+            if !outer.is_null() {
+                for arm in &arms {
+                    FillRect(hdc, arm, outer);
+                    if !inner.is_null() {
+                        let core = RECT {
+                            left: arm.left + 1,
+                            top: arm.top + 1,
+                            right: arm.right - 1,
+                            bottom: arm.bottom - 1,
+                        };
+                        FillRect(hdc, &core, inner);
+                    }
+                }
+                DeleteObject(outer as _);
+            }
+            if !inner.is_null() {
+                DeleteObject(inner as _);
+            }
+            EndPaint(hwnd, &paint);
+        }
+    }
+}
+
+pub(super) fn paint_overlay(hwnd: HWND) {
+    let mode = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) };
+    if mode == OVERLAY_MODE_CROSSHAIR {
+        paint_crosshair(hwnd);
+    } else {
+        paint_border(hwnd);
+    }
+}
+
+fn paint_border(hwnd: HWND) {
     unsafe {
         let mut paint: PAINTSTRUCT = std::mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut paint);
@@ -277,16 +421,15 @@ mod tests {
             Dwm::DwmFlush,
             Gdi::{
                 BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap,
-                CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, FillRect, GetDC,
-                GetDIBits, GetWindowRgn, PtInRegion, ReleaseDC, SRCCOPY, SelectObject,
+                CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GetDC, GetDIBits,
+                GetWindowRgn, PtInRegion, ReleaseDC, SRCCOPY, SelectObject,
             },
         },
         Storage::Xps::PrintWindow,
         UI::WindowsAndMessaging::{
-            DefWindowProcW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW,
-            GetWindowTextLengthW, HTTRANSPARENT, MA_NOACTIVATEANDEAT, WM_ERASEBKGND,
-            WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT,
-            WS_EX_APPWINDOW,
+            DefWindowProcW, GWL_EXSTYLE, GetForegroundWindow, GetWindowTextLengthW, HTTRANSPARENT,
+            MA_NOACTIVATEANDEAT, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE,
+            WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WS_EX_APPWINDOW,
         },
     };
 
@@ -302,7 +445,7 @@ mod tests {
             WM_MOUSEACTIVATE => MA_NOACTIVATEANDEAT as LRESULT,
             WM_NCHITTEST => HTTRANSPARENT as LRESULT,
             WM_PAINT => {
-                paint_border(hwnd);
+                paint_overlay(hwnd);
                 0
             }
             _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
@@ -621,5 +764,54 @@ mod tests {
         drop(reader);
         drop(image);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn native_crosshair_overlay_is_non_activating_hollow_centered_and_capture_excluded() {
+        let overlay = RegionOverlay::create(probe_overlay_proc)
+            .expect("overlay creates with capture exclusion");
+        let before_foreground = unsafe { GetForegroundWindow() };
+
+        assert!(show_overlay_crosshair(overlay.hwnd, 240, 220));
+        assert!(verify_capture_exclusion(overlay.hwnd));
+        assert_ne!(unsafe { GetForegroundWindow() }, overlay.hwnd);
+        assert_eq!(unsafe { GetForegroundWindow() }, before_foreground);
+
+        unsafe {
+            let region = CreateRectRgn(0, 0, 0, 0);
+            assert!(!region.is_null());
+            assert_ne!(GetWindowRgn(overlay.hwnd, region), 0);
+            assert_eq!(PtInRegion(region, 0, 0), 0);
+            assert_eq!(PtInRegion(region, 23, 23), 0);
+            assert_eq!(PtInRegion(region, 10, 10), 0);
+            assert_eq!(PtInRegion(region, 12, 12), 0);
+            assert_eq!(PtInRegion(region, 13, 13), 0);
+            assert_ne!(PtInRegion(region, 0, 10), 0);
+            assert_ne!(PtInRegion(region, 5, 11), 0);
+            assert_ne!(PtInRegion(region, 18, 12), 0);
+            assert_ne!(PtInRegion(region, 11, 4), 0);
+            assert_ne!(PtInRegion(region, 12, 19), 0);
+            DeleteObject(region as _);
+        }
+
+        let printed = print_window_rgb(overlay.hwnd, CROSSHAIR_SIZE, CROSSHAIR_SIZE);
+        let at = |x: usize, y: usize| printed[y * (CROSSHAIR_SIZE as usize) + x];
+        assert_eq!(at(0, 10), (16, 17, 20));
+        assert_eq!(at(5, 11), (250, 250, 250));
+        assert_eq!(at(11, 5), (250, 250, 250));
+
+        assert!(show_overlay_crosshair(overlay.hwnd, 300, 280));
+        assert!(show_overlay_rect(
+            overlay.hwnd,
+            RegionRect {
+                left: 200,
+                top: 200,
+                right: 300,
+                bottom: 300,
+            },
+        ));
+        assert!(verify_capture_exclusion(overlay.hwnd));
+        assert!(show_overlay_crosshair(overlay.hwnd, 260, 260));
+        assert!(verify_capture_exclusion(overlay.hwnd));
     }
 }

@@ -290,6 +290,8 @@ pub(in crate::agent::providers) async fn readiness(
             usage: None,
             rate_limits: Vec::new(),
             messages: Vec::new(),
+            turn_attachments: Default::default(),
+            continuity: None,
             activity: Vec::new(),
             capture: CaptureSnapshot::default(),
             queued_followup: None,

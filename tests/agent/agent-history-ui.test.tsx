@@ -317,7 +317,7 @@ describe("Agent history operations through the rendered list", () => {
     );
 
     expect(screen.getByText("Algorithm notes")).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Export Algorithm notes as Markdown" }));
+    fireEvent.click(screen.getByRole("button", { name: "Copy Algorithm notes as Markdown" }));
     await waitFor(() => expect(exported).toEqual(["deep-1"]));
   });
 });

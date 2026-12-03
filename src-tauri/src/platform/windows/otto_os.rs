@@ -1,8 +1,7 @@
 use crate::shell::notch::RectPx;
 use crate::shell::otto_os::unpack_notch;
 use std::ptr::null;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::Emitter;
 use windows_sys::Win32::Foundation::{HWND, RECT};
@@ -120,24 +119,86 @@ fn watch_interval(bar_present: bool, motion_recent: bool) -> Duration {
     }
 }
 
-pub struct OttoOsWatch(Arc<AtomicBool>);
+struct WatchState {
+    paused: bool,
+    stop: bool,
+}
+
+struct WatchControl {
+    state: Mutex<WatchState>,
+    wake: Condvar,
+}
+
+pub struct OttoOsWatch(Arc<WatchControl>);
+
+impl OttoOsWatch {
+    pub fn set_paused(&self, paused: bool) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.paused = paused;
+            self.0.wake.notify_all();
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.0
+            .state
+            .lock()
+            .map(|state| state.paused)
+            .unwrap_or(true)
+    }
+}
 
 pub fn start(
     app: tauri::AppHandle,
     otto_hwnd: Option<isize>,
+    initially_paused: bool,
     on_presence: impl Fn(Presence) -> bool + Send + 'static,
 ) -> OttoOsWatch {
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&stop);
+    let control = Arc::new(WatchControl {
+        state: Mutex::new(WatchState {
+            paused: initially_paused,
+            stop: false,
+        }),
+        wake: Condvar::new(),
+    });
+    let worker = Arc::clone(&control);
     std::thread::spawn(move || {
-        let mut cached_bar = find_bar();
+        let mut cached_bar = if initially_paused { None } else { find_bar() };
         let mut active_before = cached_bar.is_some();
         let mut last_presence: Option<Presence> = None;
         let mut last_motion: Option<Instant> = None;
         let mut last_raise: Option<Instant> = None;
-        while !flag.load(Ordering::Relaxed) {
-            let motion_recent = last_motion.is_some_and(|at| at.elapsed() < MOTION_COAST);
-            std::thread::sleep(watch_interval(active_before, motion_recent));
+        loop {
+            {
+                let mut state = worker
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while state.paused && !state.stop {
+                    last_presence = None;
+                    last_motion = None;
+                    last_raise = None;
+                    state = worker
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                if state.stop {
+                    break;
+                }
+                let motion_recent = last_motion.is_some_and(|at| at.elapsed() < MOTION_COAST);
+                let interval = watch_interval(active_before, motion_recent);
+                let (next_state, _) = worker
+                    .wake
+                    .wait_timeout(state, interval)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if next_state.stop {
+                    break;
+                }
+                if next_state.paused {
+                    continue;
+                }
+            }
             let bar = resolve_bar(&mut cached_bar);
             let current = bar.and_then(|hwnd| {
                 let value = presence_for(hwnd);
@@ -174,12 +235,15 @@ pub fn start(
             }
         }
     });
-    OttoOsWatch(stop)
+    OttoOsWatch(control)
 }
 
 impl Drop for OttoOsWatch {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        if let Ok(mut state) = self.0.state.lock() {
+            state.stop = true;
+            self.0.wake.notify_all();
+        }
     }
 }
 

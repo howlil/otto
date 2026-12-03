@@ -1,4 +1,5 @@
 use super::{
+    region_state::RegionRect,
     scroll::{RgbaFrame, ScrollLimits, capture_scrolling_stitched},
     target::{WindowTarget, valid_capture_window, window_pid},
 };
@@ -6,15 +7,17 @@ use crate::agent::CapturedImage;
 use std::{
     fs::{self, OpenOptions},
     io::BufWriter,
+    mem::size_of,
     path::{Path, PathBuf},
+    ptr::null_mut,
     time::{Duration, SystemTime},
 };
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HWND, RECT},
+    Foundation::{CloseHandle, ERROR_INVALID_PARAMETER, GetLastError, HWND, POINT, RECT},
     Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetWindowDC, ReleaseDC, SRCCOPY,
-        SelectObject,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, GetWindowDC,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, ReleaseDC, SRCCOPY, SelectObject,
     },
     Storage::Xps::PrintWindow,
     System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
@@ -123,6 +126,16 @@ pub(super) fn capture_rgba(
     height: i32,
     screen_origin: Option<(i32, i32)>,
 ) -> Result<RgbaFrame, String> {
+    capture_pixels(hwnd, width, height, screen_origin, true)
+}
+
+fn capture_pixels(
+    hwnd: HWND,
+    width: i32,
+    height: i32,
+    screen_origin: Option<(i32, i32)>,
+    convert_to_rgba: bool,
+) -> Result<RgbaFrame, String> {
     if !(1..=MAX_EDGE).contains(&width)
         || !(1..=MAX_EDGE).contains(&height)
         || (width as u64) * (height as u64) > MAX_PIXELS
@@ -212,15 +225,24 @@ pub(super) fn capture_rgba(
         return Err("Cannot read the rendered target pixels.".into());
     }
 
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-        pixel[3] = 255;
+    if convert_to_rgba {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+            pixel[3] = 255;
+        }
     }
     Ok(RgbaFrame {
         width: width as usize,
         height: height as usize,
         pixels,
     })
+}
+
+pub(super) fn is_blank_black_frame(pixels: &[u8]) -> bool {
+    pixels.is_empty()
+        || pixels
+            .chunks_exact(4)
+            .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
 }
 
 pub(super) fn write_png_capture(frame: &RgbaFrame) -> Result<CapturedImage, String> {
@@ -233,6 +255,13 @@ pub(super) fn write_png_capture(frame: &RgbaFrame) -> Result<CapturedImage, Stri
         || (width as u64) * (height as u64) > MAX_PIXELS
     {
         return Err("Capture size exceeds the supported image limit.".into());
+    }
+    if is_blank_black_frame(&frame.pixels) {
+        crate::diagnostics::record("capture", "blank_frame_rejected", None);
+        return Err(
+            "Captured image was completely blank or protected (DRM/capture exclusion). Nothing was captured."
+                .into(),
+        );
     }
     let nonce = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -324,4 +353,46 @@ pub(super) fn cleanup_orphan_captures(
 
 pub(super) fn cleanup_startup_captures() {
     cleanup_orphan_captures(&std::env::temp_dir(), SystemTime::now(), process_is_active);
+}
+
+pub(super) fn virtual_screen_bounds() -> RegionRect {
+    let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(0);
+    let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(0);
+    RegionRect {
+        left,
+        top,
+        right: left.saturating_add(width),
+        bottom: top.saturating_add(height),
+    }
+}
+
+pub(super) fn monitor_bounds_at(x: i32, y: i32) -> RegionRect {
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        if !monitor.is_null() {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                return RegionRect {
+                    left: info.rcMonitor.left,
+                    top: info.rcMonitor.top,
+                    right: info.rcMonitor.right,
+                    bottom: info.rcMonitor.bottom,
+                };
+            }
+        }
+    }
+    virtual_screen_bounds()
+}
+
+pub(super) fn capture_monitor_bgra(bounds: RegionRect) -> Result<RgbaFrame, String> {
+    capture_pixels(
+        null_mut(),
+        bounds.width(),
+        bounds.height(),
+        Some((bounds.left, bounds.top)),
+        false,
+    )
 }

@@ -54,9 +54,9 @@
   --color-otto-text-floating-muted: #b0b1b7;
   --color-otto-placeholder-deep: #777;
   --color-otto-scrollbar-track: #444;
-  --color-otto-switch-track: #49494d;
-  --color-otto-switch-border: #555;
-  --color-otto-switch-enabled: #5d6774;
+  --color-otto-switch-track: #36383f;
+  --color-otto-switch-border: #4e5058;
+  --color-otto-switch-enabled: #9cb8a8;
   --color-otto-settings-label: #bdbdc1;
   --color-otto-text-paper: #ddd;
   --color-otto-slider-outline: #aaaeb7;
@@ -261,6 +261,24 @@ body,
 
 .otto-scrollbar-hidden::-webkit-scrollbar {
   display: none;
+}
+
+.otto-scrollbar-subtle {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-otto-line-strong) transparent;
+}
+.otto-scrollbar-subtle::-webkit-scrollbar {
+  width: 5px;
+}
+.otto-scrollbar-subtle::-webkit-scrollbar-track {
+  background: transparent;
+}
+.otto-scrollbar-subtle::-webkit-scrollbar-thumb {
+  border-radius: 9999px;
+  background: var(--color-otto-line-strong);
+}
+.otto-scrollbar-subtle::-webkit-scrollbar-thumb:hover {
+  background: var(--color-otto-line-hover);
 }
 
 button,
@@ -853,4 +871,28 @@ h4.md-h {
   --color-otto-surface: var(--color-otto-obsidian);
   --color-otto-nav-bg: var(--color-otto-obsidian);
   --color-otto-line: rgb(255 255 255 / 14%);
+}
+
+@media (forced-colors: active) {
+  .otto-shell-surface {
+    background-color: Canvas;
+    color: CanvasText;
+    border: 1px solid ButtonBorder;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  button,
+  input,
+  textarea {
+    border-color: ButtonBorder;
+    color: ButtonText;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
 }

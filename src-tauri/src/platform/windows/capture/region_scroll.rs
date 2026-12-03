@@ -1,20 +1,22 @@
-use super::{region_state::RegionRect, scroll::RgbaFrame};
+use super::{
+    image::{capture_monitor_bgra, capture_screen_rect, virtual_screen_bounds, write_png_capture},
+    region_scroll_band::{detect_scroll_band, frame_row, frames_differ_quick, resolve_column_span},
+    region_scroll_match::{BandMatch, FrameProfile, build_frame_profile, find_band_overlap},
+    region_state::{RegionRect, SelectionState},
+    scroll::RgbaFrame,
+};
+use crate::agent::CapturedImageOutcome;
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 
-const STATIC_ROW_DIFF: u32 = 2;
-const MAX_MATCH_CHANNEL_DIFF: u32 = 4;
-const MIN_BAND_HEIGHT: usize = 32;
-const MIN_SCROLL_DELTA: usize = 4;
-const SCROLLBAR_GUARD_PX: usize = 24;
-const FINGERPRINT_BUCKETS: usize = 16;
 const MIN_CROP_EDGE: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BandMatch {
-    top: usize,
-    bottom: usize,
-    delta_y: usize,
-    avg: u32,
-    var: u32,
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ScrollSampleContext {
+    pub(super) selection: Option<RegionRect>,
+    pub(super) start_x: i32,
+    pub(super) start_y: i32,
+    pub(super) wheel_hint: i32,
+    pub(super) explicit_scroll: bool,
 }
 
 struct ScrollBand {
@@ -30,24 +32,48 @@ pub(super) struct RegionScrollCanvas {
     monitor: RegionRect,
     max_height: usize,
     max_pixels: usize,
+    bgra: bool,
     initial: RgbaFrame,
     latest: Option<RgbaFrame>,
+    latest_profile: Option<FrameProfile>,
     band: Option<ScrollBand>,
 }
 
 impl RegionScrollCanvas {
+    #[cfg(test)]
     pub(super) fn new(
         monitor: RegionRect,
         initial: RgbaFrame,
         max_height: usize,
         max_pixels: usize,
     ) -> Self {
+        Self::with_format(monitor, initial, max_height, max_pixels, false)
+    }
+
+    pub(super) fn new_bgra(
+        monitor: RegionRect,
+        initial: RgbaFrame,
+        max_height: usize,
+        max_pixels: usize,
+    ) -> Self {
+        Self::with_format(monitor, initial, max_height, max_pixels, true)
+    }
+
+    fn with_format(
+        monitor: RegionRect,
+        initial: RgbaFrame,
+        max_height: usize,
+        max_pixels: usize,
+        bgra: bool,
+    ) -> Self {
         Self {
             monitor,
             max_height,
             max_pixels,
+            bgra,
             initial,
             latest: None,
+            latest_profile: None,
             band: None,
         }
     }
@@ -58,6 +84,20 @@ impl RegionScrollCanvas {
 
     pub(super) const fn monitor(&self) -> RegionRect {
         self.monitor
+    }
+
+    pub(super) fn has_scrolled(&self) -> bool {
+        self.band.as_ref().is_some_and(|b| b.offset != 0)
+    }
+
+    pub(super) fn frame_differs(&self, next: &RgbaFrame, selection: Option<RegionRect>) -> bool {
+        let sel_cols = selection.map(|rect| {
+            let left = (rect.left - self.monitor.left).clamp(0, self.initial.width as i32) as usize;
+            let right =
+                (rect.right - self.monitor.left).clamp(0, self.initial.width as i32) as usize;
+            (left, right)
+        });
+        frames_differ_quick(self.latest_frame(), next, sel_cols)
     }
 
     #[cfg(test)]
@@ -84,22 +124,73 @@ impl RegionScrollCanvas {
         }
     }
 
-    pub(super) fn push_frame(&mut self, next: RgbaFrame, wheel_hint: i16) -> bool {
-        let prev = self.latest_frame();
-        if next.width == 0
-            || next.height == 0
-            || next.width != prev.width
-            || next.height != prev.height
-        {
+    pub(super) fn push_frame(&mut self, next: RgbaFrame, ctx: ScrollSampleContext) -> bool {
+        let (prev_w, prev_h) = {
+            let prev = self.latest_frame();
+            (prev.width, prev.height)
+        };
+        if next.width == 0 || next.height == 0 || next.width != prev_w || next.height != prev_h {
             return false;
         }
-        let Some((c0, c1)) = active_column_span(prev, &next) else {
+        let sel_cols = ctx.selection.map(|rect| {
+            let left = (rect.left - self.monitor.left).clamp(0, prev_w as i32) as usize;
+            let right = (rect.right - self.monitor.left).clamp(0, prev_w as i32) as usize;
+            (left, right)
+        });
+        let anchor_x = Some((ctx.start_x - self.monitor.left).clamp(0, prev_w as i32) as usize);
+        let anchor_y = Some((ctx.start_y - self.monitor.top).clamp(0, prev_h as i32) as usize);
+        let Some((c0, c1)) = resolve_column_span(self.latest_frame(), &next, sel_cols, anchor_x)
+        else {
             return false;
         };
-        let bounds = self.band.as_ref().map(|b| (b.top, b.bottom));
-        let down = find_band_overlap(prev, &next, c0, c1, bounds);
-        let up = find_band_overlap(&next, prev, c0, c1, bounds);
-        let Some((m, signed_delta)) = choose_direction(down, up, wheel_hint) else {
+        let cache_hit = self
+            .latest_profile
+            .as_ref()
+            .is_some_and(|p| p.c0 == c0 && p.c1 == c1);
+        if !cache_hit {
+            let built = build_frame_profile(self.latest_frame(), c0, c1);
+            self.latest_profile = Some(built);
+        }
+        let next_profile = build_frame_profile(&next, c0, c1);
+        let prev = self.latest_frame();
+        let prev_profile = self.latest_profile.as_ref().expect("profile initialized");
+        let bounds = match &self.band {
+            Some(b) => (b.top, b.bottom),
+            None => {
+                let Some(detected) =
+                    detect_scroll_band(prev, &next, prev_profile, &next_profile, anchor_y)
+                else {
+                    return false;
+                };
+                detected
+            }
+        };
+        let effective_explicit = ctx.explicit_scroll || self.band.is_some();
+        let down = if ctx.wheel_hint <= 0 {
+            find_band_overlap(
+                prev,
+                &next,
+                prev_profile,
+                &next_profile,
+                bounds,
+                effective_explicit,
+            )
+        } else {
+            None
+        };
+        let up = if ctx.wheel_hint >= 0 {
+            find_band_overlap(
+                &next,
+                prev,
+                &next_profile,
+                prev_profile,
+                bounds,
+                effective_explicit,
+            )
+        } else {
+            None
+        };
+        let Some((m, signed_delta)) = choose_direction(down, up, ctx.wheel_hint) else {
             return false;
         };
         if signed_delta == 0 {
@@ -107,6 +198,7 @@ impl RegionScrollCanvas {
         }
         self.apply_scroll_step(&next, m.top, m.bottom, signed_delta);
         self.latest = Some(next);
+        self.latest_profile = Some(next_profile);
         true
     }
 
@@ -225,6 +317,12 @@ impl RegionScrollCanvas {
             };
             pixels.extend_from_slice(slice);
         }
+        if self.bgra {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+                pixel[3] = 255;
+            }
+        }
         Some(RgbaFrame {
             width: out_w,
             height: out_h,
@@ -233,209 +331,26 @@ impl RegionScrollCanvas {
     }
 }
 
-fn frame_row(f: &RgbaFrame, y: usize) -> &[u8] {
-    &f.pixels[y * f.width * 4..(y + 1) * f.width * 4]
-}
-
 fn append_rows(target: &mut Vec<u8>, f: &RgbaFrame, start: usize, end: usize) {
     target.extend_from_slice(&f.pixels[start * f.width * 4..end * f.width * 4]);
-}
-
-fn active_column_span(prev: &RgbaFrame, next: &RgbaFrame) -> Option<(usize, usize)> {
-    let (w, h) = (prev.width, prev.height);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let buckets = w.clamp(1, 64);
-    let (bw, y_step) = ((w / buckets).max(1), (h / 48).max(1));
-    let (mut first, mut last) = (None, None);
-    for b in 0..buckets {
-        let c0 = b * bw;
-        let c1 = if b + 1 == buckets {
-            w
-        } else {
-            ((b + 1) * bw).min(w)
-        };
-        let x_step = ((c1 - c0) / 4).max(1);
-        let (mut sum, mut count) = (0_u64, 0_u64);
-        for y in (0..h).step_by(y_step) {
-            let (ra, rb) = (frame_row(prev, y), frame_row(next, y));
-            for x in (c0..c1).step_by(x_step) {
-                let i = x * 4;
-                sum += ra[i].abs_diff(rb[i]) as u64
-                    + ra[i + 1].abs_diff(rb[i + 1]) as u64
-                    + ra[i + 2].abs_diff(rb[i + 2]) as u64;
-                count += 3;
-            }
-        }
-        if count > 0 && (sum / count) as u32 > STATIC_ROW_DIFF {
-            first.get_or_insert(c0);
-            last = Some(c1);
-        }
-    }
-    let (start, mut end) = (first?, last?);
-    if end <= start {
-        return None;
-    }
-    if end - start > SCROLLBAR_GUARD_PX * 3 {
-        end -= SCROLLBAR_GUARD_PX;
-    }
-    if end - start < 16 {
-        return Some((0, w.saturating_sub(SCROLLBAR_GUARD_PX).max(w / 2)));
-    }
-    Some((start, end))
-}
-
-fn row_diff_span(a: &RgbaFrame, ay: usize, b: &RgbaFrame, by: usize, c0: usize, c1: usize) -> u32 {
-    let (ra, rb, span) = (frame_row(a, ay), frame_row(b, by), c1.saturating_sub(c0));
-    if span == 0 {
-        return u32::MAX;
-    }
-    let (step, mut sum, mut count) = ((span / 96).max(1), 0_u64, 0_u64);
-    for x in (c0..c1).step_by(step) {
-        let i = x * 4;
-        sum += ra[i].abs_diff(rb[i]) as u64
-            + ra[i + 1].abs_diff(rb[i + 1]) as u64
-            + ra[i + 2].abs_diff(rb[i + 2]) as u64;
-        count += 3;
-    }
-    (sum / count.max(1)) as u32
-}
-
-fn fingerprints_span(f: &RgbaFrame, c0: usize, c1: usize) -> Vec<[u16; FINGERPRINT_BUCKETS]> {
-    let bw = (c1.saturating_sub(c0).max(1) / FINGERPRINT_BUCKETS).max(1);
-    let step = (bw / 4).max(1);
-    (0..f.height)
-        .map(|y| {
-            let row = frame_row(f, y);
-            let mut buckets = [0_u16; FINGERPRINT_BUCKETS];
-            for (bi, slot) in buckets.iter_mut().enumerate() {
-                let s = c0 + bi * bw;
-                if s >= c1 {
-                    break;
-                }
-                let (mut sum, mut count) = (0_u32, 0_u32);
-                for x in (s..(s + bw).min(c1)).step_by(step) {
-                    let i = x * 4;
-                    sum += row[i] as u32 + row[i + 1] as u32 + row[i + 2] as u32;
-                    count += 3;
-                }
-                *slot = sum.checked_div(count).unwrap_or(0) as u16;
-            }
-            buckets
-        })
-        .collect()
-}
-
-fn fp_diff(a: &[u16; FINGERPRINT_BUCKETS], b: &[u16; FINGERPRINT_BUCKETS]) -> u32 {
-    a.iter()
-        .zip(b)
-        .map(|(l, r)| l.abs_diff(*r) as u32)
-        .sum::<u32>()
-        / FINGERPRINT_BUCKETS as u32
-}
-
-fn band_variance(fp: &[[u16; FINGERPRINT_BUCKETS]], start: usize, end: usize) -> u32 {
-    if end <= start + 1 {
-        return 0;
-    }
-    let step = ((end - start) / 24).max(1);
-    (start..end - step).step_by(step).fold(0_u32, |acc, y| {
-        acc.saturating_add(fp_diff(&fp[y], &fp[y + step]))
-    })
-}
-
-fn find_band_overlap(
-    prev: &RgbaFrame,
-    next: &RgbaFrame,
-    c0: usize,
-    c1: usize,
-    fixed: Option<(usize, usize)>,
-) -> Option<BandMatch> {
-    if c1 <= c0 {
-        return None;
-    }
-    let (top, bottom) = fixed.unwrap_or_else(|| {
-        let mut t = 0;
-        while t < prev.height && row_diff_span(prev, t, next, t, c0, c1) <= STATIC_ROW_DIFF {
-            t += 1;
-        }
-        let mut b = prev.height;
-        while b > t && row_diff_span(prev, b - 1, next, b - 1, c0, c1) <= STATIC_ROW_DIFF {
-            b -= 1;
-        }
-        (t, b)
-    });
-    let band_h = bottom.saturating_sub(top);
-    if band_h < MIN_BAND_HEIGHT {
-        return None;
-    }
-    let min_ov = (band_h / 6).clamp(16, 120).min(band_h - 1);
-    let (min_d, max_d) = (MIN_SCROLL_DELTA.min(band_h - min_ov), band_h - min_ov);
-    if min_d > max_d {
-        return None;
-    }
-
-    let (pfp, nfp) = (
-        fingerprints_span(prev, c0, c1),
-        fingerprints_span(next, c0, c1),
-    );
-    let mut coarse: Vec<(u32, usize)> = (min_d..=max_d)
-        .map(|dy| {
-            let ov = band_h - dy;
-            let step = (ov / 24).max(1);
-            let (mut sum, mut rows) = (0_u64, 0_u64);
-            for off in (0..ov).step_by(step) {
-                sum += fp_diff(&pfp[top + dy + off], &nfp[top + off]) as u64;
-                rows += 1;
-            }
-            ((sum / rows.max(1)) as u32, dy)
-        })
-        .collect();
-    coarse.sort_unstable_by_key(|&(avg, dy)| (avg, dy));
-
-    let mut best: Option<BandMatch> = None;
-    for &(_, dy) in coarse.iter().take(6) {
-        let ov = band_h - dy;
-        let step = (ov / 64).max(1);
-        let (mut sum, mut rows) = (0_u64, 0_u64);
-        for off in (0..ov).step_by(step) {
-            sum += row_diff_span(prev, top + dy + off, next, top + off, c0, c1) as u64;
-            rows += 1;
-        }
-        let avg = (sum / rows.max(1)) as u32;
-        if avg > MAX_MATCH_CHANNEL_DIFF {
-            continue;
-        }
-        let cand = BandMatch {
-            top,
-            bottom,
-            delta_y: dy,
-            avg,
-            var: band_variance(&nfp, top, top + ov),
-        };
-        let better = best.is_none_or(|cur| {
-            cand.avg + 1 < cur.avg
-                || (cand.avg.abs_diff(cur.avg) <= 1
-                    && (cand.var > cur.var || (cand.var == cur.var && cand.delta_y < cur.delta_y)))
-        });
-        if better {
-            best = Some(cand);
-        }
-    }
-    best
 }
 
 fn choose_direction(
     down: Option<BandMatch>,
     up: Option<BandMatch>,
-    hint: i16,
+    wheel_hint: i32,
 ) -> Option<(BandMatch, i32)> {
+    if wheel_hint < 0 {
+        return down.map(|d| (d, d.delta_y as i32));
+    }
+    if wheel_hint > 0 {
+        return up.map(|u| (u, -(u.delta_y as i32)));
+    }
     match (down, up) {
         (Some(d), None) => Some((d, d.delta_y as i32)),
         (None, Some(u)) => Some((u, -(u.delta_y as i32))),
         (Some(d), Some(u)) => {
-            if d.avg + 1 < u.avg || (u.avg <= d.avg + 1 && hint <= 0) {
+            if d.avg < u.avg || (d.avg == u.avg && d.inlier_pct >= u.inlier_pct) {
                 Some((d, d.delta_y as i32))
             } else {
                 Some((u, -(u.delta_y as i32)))
@@ -443,6 +358,51 @@ fn choose_direction(
         }
         (None, None) => None,
     }
+}
+
+pub(super) fn finalize_region_capture(
+    selection: Option<(SelectionState, Option<RegionScrollCanvas>)>,
+) -> Result<CapturedImageOutcome, String> {
+    let Some((final_state, scroll_canvas)) = selection else {
+        return Ok(CapturedImageOutcome::Cancelled);
+    };
+    let _ = unsafe { DwmFlush() };
+    if let Some(mut canvas) = scroll_canvas {
+        let selection_rect = Some(final_state.current_rect());
+        let explicit_scroll = final_state.wheel_ticks > 0;
+        if let Ok(final_frame) = capture_monitor_bgra(canvas.monitor())
+            && (final_state.scrolled
+                || canvas.has_scrolled()
+                || canvas.frame_differs(&final_frame, selection_rect))
+        {
+            canvas.push_frame(
+                final_frame,
+                ScrollSampleContext {
+                    selection: selection_rect,
+                    start_x: final_state.start_x,
+                    start_y: final_state.start_y,
+                    wheel_hint: i32::from(final_state.last_wheel_delta),
+                    explicit_scroll,
+                },
+            );
+        }
+        if canvas.has_scrolled()
+            && let Some(cropped) = canvas.crop_selection(
+                final_state.start_x,
+                final_state.start_y,
+                final_state.current_x,
+                final_state.current_y,
+            )
+        {
+            return write_png_capture(&cropped).map(CapturedImageOutcome::Captured);
+        }
+    }
+    let clamped = final_state.current_rect().clamp_to(virtual_screen_bounds());
+    if !clamped.meets_minimum() {
+        return Ok(CapturedImageOutcome::Cancelled);
+    }
+    capture_screen_rect(clamped.left, clamped.top, clamped.width(), clamped.height())
+        .map(CapturedImageOutcome::Captured)
 }
 
 #[cfg(test)]
@@ -505,6 +465,68 @@ mod tests {
         }
     }
 
+    fn render_sparse_text_browser_frame(
+        width: usize,
+        viewport_height: usize,
+        scroll_offset_y: usize,
+        hover_card_y: Option<(usize, usize)>,
+    ) -> RgbaFrame {
+        let header = 32;
+        let footer = 16;
+        let mut pixels = vec![255_u8; width * viewport_height * 4];
+        for y in 0..viewport_height {
+            for x in 0..width {
+                let dst = (y * width + x) * 4;
+                if y < header {
+                    let v = if y == header - 1 { 180 } else { 32 };
+                    pixels[dst..dst + 4].copy_from_slice(&[v, v, v, 255]);
+                } else if y >= viewport_height - footer {
+                    pixels[dst..dst + 4].copy_from_slice(&[28, 30, 34, 255]);
+                } else {
+                    let doc_y = scroll_offset_y + (y - header);
+                    let in_hover = hover_card_y.is_some_and(|(hy0, hy1)| {
+                        (hy0..hy1).contains(&y) && (100..260).contains(&x)
+                    });
+                    if in_hover {
+                        pixels[dst..dst + 4].copy_from_slice(&[228, 236, 248, 255]);
+                    }
+                    if doc_y >= 48 {
+                        let line_index = (doc_y - 48) / 22;
+                        let line_y = (doc_y - 48) % 22;
+                        let line_width = 70 + ((line_index * 37) % 140);
+                        let is_glyph = (4..12).contains(&line_y)
+                            && (100..100 + line_width).contains(&x)
+                            && !(x + line_index * 13 + line_y * 7).is_multiple_of(5);
+                        if is_glyph {
+                            pixels[dst..dst + 4].copy_from_slice(&[24, 26, 30, 255]);
+                        }
+                    }
+                }
+            }
+        }
+        RgbaFrame {
+            width,
+            height: viewport_height,
+            pixels,
+        }
+    }
+
+    fn explicit_ctx(
+        start_x: i32,
+        start_y: i32,
+        end_x: i32,
+        end_y: i32,
+        wheel_hint: i32,
+    ) -> ScrollSampleContext {
+        ScrollSampleContext {
+            selection: Some(RegionRect::from_points(start_x, start_y, end_x, end_y)),
+            start_x,
+            start_y,
+            wheel_hint,
+            explicit_scroll: true,
+        }
+    }
+
     #[test]
     fn scrolling_down_keeps_x1y1_anchored_at_initial_content_and_stitches_to_x2y2() {
         let (width, viewport_height, header, footer, sidebar) = (320, 240, 28, 20, 48);
@@ -519,12 +541,13 @@ mod tests {
         let f1 = render_monitor_frame(&doc, width, viewport_height, 80, header, footer, sidebar);
         let f2 = render_monitor_frame(&doc, width, viewport_height, 160, header, footer, sidebar);
 
+        let ctx = explicit_ctx(80, 70, 260, 190, -120);
         let mut canvas = RegionScrollCanvas::new(monitor, f0, 4096, 24_000_000);
         assert_eq!(canvas.visual_anchor_y(70), 70);
-        assert!(canvas.push_frame(f1, -120));
+        assert!(canvas.push_frame(f1, ctx));
         assert_eq!(canvas.scrolled_offset(), 80);
         assert_eq!(canvas.visual_anchor_y(70), 28);
-        assert!(canvas.push_frame(f2, -120));
+        assert!(canvas.push_frame(f2, ctx));
         assert_eq!(canvas.scrolled_offset(), 160);
         assert_eq!(canvas.visual_anchor_y(70), 28);
 
@@ -568,10 +591,12 @@ mod tests {
         let f1 = render_monitor_frame(&doc, width, viewport_height, 90, header, footer, 0);
         let f2 = render_monitor_frame(&doc, width, viewport_height, 40, header, footer, 0);
 
+        let down_ctx = explicit_ctx(120, 50 + 80, 320, 50 + 180, -120);
+        let up_ctx = explicit_ctx(120, 50 + 80, 320, 50 + 180, 120);
         let mut canvas = RegionScrollCanvas::new(monitor, f0, 4096, 24_000_000);
-        assert!(canvas.push_frame(f1, -120));
+        assert!(canvas.push_frame(f1, down_ctx));
         assert_eq!(canvas.scrolled_offset(), 90);
-        assert!(canvas.push_frame(f2, 120));
+        assert!(canvas.push_frame(f2, up_ctx));
         assert_eq!(canvas.scrolled_offset(), 40);
         assert_eq!(canvas.visual_anchor_y(50 + 80), 50 + 40);
 
@@ -580,5 +605,273 @@ mod tests {
             .expect("net scroll crop succeeds");
         assert_eq!(cropped.width, 200);
         assert_eq!(cropped.height, (180 + 40) - 80);
+    }
+
+    #[test]
+    fn sparse_text_page_with_top_margin_and_hover_highlight_stitches_full_taller_than_screen_span()
+    {
+        let (width, viewport_height) = (400, 260);
+        let monitor = RegionRect {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: viewport_height as i32,
+        };
+        let f0 = render_sparse_text_browser_frame(width, viewport_height, 0, Some((150, 178)));
+        let f1 = render_sparse_text_browser_frame(width, viewport_height, 95, Some((150, 178)));
+        let f2 = render_sparse_text_browser_frame(width, viewport_height, 190, Some((150, 178)));
+        let f3 = render_sparse_text_browser_frame(width, viewport_height, 285, Some((150, 178)));
+
+        let start_y = 56;
+        let end_y = 220;
+        let ctx = explicit_ctx(90, start_y, 330, end_y, -120);
+        let mut canvas = RegionScrollCanvas::new(monitor, f0, 4096, 24_000_000);
+        assert!(canvas.push_frame(f1, ctx));
+        assert_eq!(canvas.scrolled_offset(), 95);
+        assert!(canvas.visual_anchor_y(start_y) <= start_y);
+        assert!(canvas.push_frame(f2, ctx));
+        assert_eq!(canvas.scrolled_offset(), 190);
+        assert!(canvas.push_frame(f3, ctx));
+        assert_eq!(canvas.scrolled_offset(), 285);
+        assert!(canvas.visual_anchor_y(start_y) <= start_y);
+
+        let cropped = canvas
+            .crop_selection(90, start_y, 330, end_y)
+            .expect("sparse browser scroll stitches cleanly");
+        assert_eq!(cropped.width, 240);
+        assert_eq!(cropped.height, (end_y - start_y + 285) as usize);
+        assert!(cropped.height > viewport_height);
+    }
+
+    #[test]
+    fn downward_wheel_hint_never_reverses_offset_to_push_x1y1_downward() {
+        let (width, viewport_height, header, footer) = (280, 220, 24, 16);
+        let doc = synthetic_document(width, 600);
+        let monitor = RegionRect {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: viewport_height as i32,
+        };
+        let f0 = render_monitor_frame(&doc, width, viewport_height, 100, header, footer, 0);
+        let f1 = render_monitor_frame(&doc, width, viewport_height, 40, header, footer, 0);
+
+        let ctx = explicit_ctx(40, 60, 240, 180, -120);
+        let mut canvas = RegionScrollCanvas::new(monitor, f0, 4096, 24_000_000);
+        assert!(!canvas.push_frame(f1, ctx));
+        assert_eq!(canvas.scrolled_offset(), 0);
+        assert_eq!(canvas.visual_anchor_y(60), 60);
+    }
+
+    fn render_hackerrank_split_pane_frame(
+        width: usize,
+        viewport_height: usize,
+        scroll_offset_y: usize,
+        tick: usize,
+        bgra: bool,
+    ) -> RgbaFrame {
+        let (header, footer, pane_left, pane_right) = (50, 30, 20, 260);
+        let mut pixels = vec![255_u8; width * viewport_height * 4];
+        let set_px = |buf: &mut [u8], x: usize, y: usize, r: u8, g: u8, b: u8| {
+            let i = (y * width + x) * 4;
+            if bgra {
+                buf[i] = b;
+                buf[i + 1] = g;
+                buf[i + 2] = r;
+                buf[i + 3] = 0;
+            } else {
+                buf[i] = r;
+                buf[i + 1] = g;
+                buf[i + 2] = b;
+                buf[i + 3] = 255;
+            }
+        };
+        for y in 0..viewport_height {
+            for x in 0..width {
+                if y < header {
+                    let shade = if y == header - 1 {
+                        185
+                    } else if (8..18).contains(&y)
+                        && (30 + (tick * 4) % 12..44 + (tick * 4) % 12).contains(&x)
+                    {
+                        220
+                    } else if (24..34).contains(&y) && (40..220).contains(&x) && x % 4 != 0 {
+                        210
+                    } else {
+                        34
+                    };
+                    set_px(
+                        &mut pixels,
+                        x,
+                        y,
+                        shade,
+                        shade.saturating_add(4),
+                        shade.saturating_add(8),
+                    );
+                } else if y >= viewport_height - footer {
+                    let clock = (viewport_height - 20..viewport_height - 10).contains(&y)
+                        && (180..210).contains(&x)
+                        && (x + tick).is_multiple_of(3);
+                    let shade = if clock { 225 } else { 26 };
+                    set_px(&mut pixels, x, y, shade, shade, shade.saturating_add(4));
+                } else if x >= pane_right + 10 {
+                    let caret = (120..136).contains(&y) && x == pane_right + 40 && tick % 2 == 1;
+                    if caret {
+                        set_px(&mut pixels, x, y, 240, 240, 240);
+                    } else {
+                        let line = ((y - header) % 18) < 8
+                            && (pane_right + 28..width - 20).contains(&x)
+                            && x % 5 != 0;
+                        let shade = if line { 180 } else { 30 };
+                        set_px(&mut pixels, x, y, shade, shade, shade.saturating_add(6));
+                    }
+                } else if (pane_left..pane_right).contains(&x) {
+                    let doc_y = scroll_offset_y + (y - header);
+                    let hover = (170..194).contains(&y) && (45..220).contains(&x);
+                    let (mut r, mut g, mut b) = if hover {
+                        (236, 242, 250)
+                    } else {
+                        (255, 255, 255)
+                    };
+                    if (pane_left + 4..pane_left + 7).contains(&x) {
+                        (r, g, b) = (212, 216, 224);
+                    }
+                    if (35..95).contains(&doc_y) {
+                        let line_idx = (doc_y - 35) / 15;
+                        let ly = (doc_y - 35) % 15;
+                        let lw = 110 + ((line_idx * 29) % 85);
+                        if (3..10).contains(&ly)
+                            && (pane_left + 16..pane_left + 16 + lw).contains(&x)
+                            && !(x + line_idx * 7 + ly * 3).is_multiple_of(4)
+                        {
+                            (r, g, b) = (44, 48, 54);
+                        }
+                    } else if (110..420).contains(&doc_y) || (490..800).contains(&doc_y) {
+                        let t_top = if doc_y < 450 { 110 } else { 490 };
+                        let ty = doc_y - t_top;
+                        let in_cols = (pane_left + 26..pane_right - 18).contains(&x);
+                        let is_vborder = x == pane_left + 26
+                            || x == pane_left + 27
+                            || x == pane_left + 124
+                            || x == pane_left + 125
+                            || x == pane_right - 18
+                            || x == pane_right - 19;
+                        let is_hborder = in_cols && (ty % 90 < 2 || ty >= 308);
+                        if is_vborder || is_hborder {
+                            (r, g, b) = (175, 178, 184);
+                        } else if in_cols {
+                            let cell_idx = (doc_y / 90) + 1;
+                            let cell_y = ty % 90;
+                            let glyph = (36..50).contains(&cell_y)
+                                && ((pane_left + 44..pane_left + 44 + 42 + (cell_idx * 11) % 24)
+                                    .contains(&x)
+                                    || (pane_left + 142
+                                        ..pane_left + 142 + 38 + (cell_idx * 17) % 24)
+                                        .contains(&x))
+                                && !(x + cell_idx * 5 + cell_y * 3).is_multiple_of(3);
+                            if glyph {
+                                (r, g, b) = (18, 22, 26);
+                            }
+                        }
+                    } else if doc_y >= 425 {
+                        let line_idx = (doc_y - 425) / 16;
+                        let ly = (doc_y - 425) % 16;
+                        let lw = 90 + ((line_idx * 31) % 110);
+                        if (4..11).contains(&ly)
+                            && (pane_left + 16..pane_left + 16 + lw).contains(&x)
+                            && !(x + line_idx * 11 + ly * 5).is_multiple_of(4)
+                        {
+                            (r, g, b) = (36, 40, 46);
+                        }
+                    }
+                    set_px(&mut pixels, x, y, r, g, b);
+                } else {
+                    set_px(&mut pixels, x, y, 244, 245, 248);
+                }
+            }
+        }
+        RgbaFrame {
+            width,
+            height: viewport_height,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn hackerrank_vertical_table_left_border_spinner_and_split_pane_stitches_and_anchors_x1y1() {
+        let (width, viewport_height) = (520, 360);
+        let monitor = RegionRect {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: viewport_height as i32,
+        };
+        let f0 = render_hackerrank_split_pane_frame(width, viewport_height, 0, 0, true);
+        let f1 = render_hackerrank_split_pane_frame(width, viewport_height, 15, 1, true);
+        let f2 = render_hackerrank_split_pane_frame(width, viewport_height, 90, 2, true);
+        let f3 = render_hackerrank_split_pane_frame(width, viewport_height, 220, 3, true);
+        let f4 = render_hackerrank_split_pane_frame(width, viewport_height, 400, 4, true);
+
+        let (start_x, start_y, end_x, end_y) = (22, 62, 255, 315);
+        let ctx = explicit_ctx(start_x, start_y, end_x, end_y, -120);
+        let mut canvas = RegionScrollCanvas::new_bgra(monitor, f0, 4096, 24_000_000);
+        assert!(canvas.push_frame(f1, ctx));
+        assert_eq!(canvas.scrolled_offset(), 15);
+        assert_eq!(canvas.visual_anchor_y(start_y), 50);
+        assert!(canvas.push_frame(f2, ctx));
+        assert_eq!(canvas.scrolled_offset(), 90);
+        assert!(canvas.push_frame(f3, ctx));
+        assert_eq!(canvas.scrolled_offset(), 220);
+        assert!(canvas.push_frame(f4, ctx));
+        assert_eq!(canvas.scrolled_offset(), 400);
+        assert_eq!(canvas.visual_anchor_y(start_y), 50);
+
+        let cropped = canvas
+            .crop_selection(start_x, start_y, end_x, end_y)
+            .expect("hackerrank bgra scroll stitches cleanly");
+        assert_eq!(cropped.width, (end_x - start_x) as usize);
+        assert_eq!(cropped.height, (end_y - start_y + 400) as usize);
+        assert!(cropped.height > viewport_height);
+        assert_eq!(cropped.pixels[3], 255);
+        let border_px = &cropped.pixels[2 * 4..2 * 4 + 4];
+        assert_eq!(border_px, &[212, 216, 224, 255]);
+    }
+
+    #[test]
+    fn passive_touchpad_scroll_stitches_without_wheel_events_and_ignores_static_flicker() {
+        let (width, viewport_height) = (520, 360);
+        let monitor = RegionRect {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: viewport_height as i32,
+        };
+        let f0 = render_hackerrank_split_pane_frame(width, viewport_height, 0, 0, false);
+        let f_static = render_hackerrank_split_pane_frame(width, viewport_height, 0, 1, false);
+        let f1 = render_hackerrank_split_pane_frame(width, viewport_height, 65, 2, false);
+        let f2 = render_hackerrank_split_pane_frame(width, viewport_height, 155, 3, false);
+
+        let passive_ctx = ScrollSampleContext {
+            selection: Some(RegionRect::from_points(22, 62, 255, 315)),
+            start_x: 22,
+            start_y: 62,
+            wheel_hint: 0,
+            explicit_scroll: false,
+        };
+        let mut canvas = RegionScrollCanvas::new(monitor, f0, 4096, 24_000_000);
+        assert!(!canvas.push_frame(f_static, passive_ctx));
+        assert_eq!(canvas.scrolled_offset(), 0);
+
+        assert!(canvas.push_frame(f1, passive_ctx));
+        assert_eq!(canvas.scrolled_offset(), 65);
+        assert_eq!(canvas.visual_anchor_y(62), 50);
+        assert!(canvas.push_frame(f2, passive_ctx));
+        assert_eq!(canvas.scrolled_offset(), 155);
+
+        let cropped = canvas
+            .crop_selection(22, 62, 255, 315)
+            .expect("passive touchpad scroll stitches cleanly");
+        assert_eq!(cropped.height, (315 - 62 + 155) as usize);
+        assert!(cropped.height > viewport_height);
     }
 }

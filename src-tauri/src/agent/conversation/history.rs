@@ -1,4 +1,7 @@
-use super::export::{format_conversation_markdown, matches_query, matching_preview};
+use super::{
+    budget::{MAX_HISTORY_BYTES, classify_write_io_error, encode_history_with_budget},
+    export::{format_conversation_markdown, matches_query, matching_preview},
+};
 use crate::agent::{ChatMessage, ProviderId, RunPhase, Snapshot, error::AgentError};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,6 +33,8 @@ pub struct ConversationRecord {
     pub created_at: u64,
     pub updated_at: u64,
     pub interrupted: bool,
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -42,6 +47,7 @@ pub struct ConversationSummary {
     pub updated_at: u64,
     pub message_count: usize,
     pub interrupted: bool,
+    pub pinned: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -79,10 +85,7 @@ impl HistoryStore {
         &self,
         query: Option<&str>,
     ) -> Result<Vec<ConversationSummary>, AgentError> {
-        let _guard = self
-            .writer
-            .lock()
-            .map_err(|_| AgentError::internal("History store is unavailable."))?;
+        let _guard = self.lock()?;
         let data = self.read_locked()?;
         let filter = query.map(str::trim).filter(|value| !value.is_empty());
         Ok(data
@@ -97,6 +100,7 @@ impl HistoryStore {
                 updated_at: record.updated_at,
                 message_count: record.messages.len(),
                 interrupted: record.interrupted,
+                pinned: record.pinned,
             })
             .collect())
     }
@@ -108,10 +112,7 @@ impl HistoryStore {
 
     pub fn open(&self, id: &str) -> Result<ConversationRecord, AgentError> {
         let id = validate_id(id)?;
-        let _guard = self
-            .writer
-            .lock()
-            .map_err(|_| AgentError::internal("History store is unavailable."))?;
+        let _guard = self.lock()?;
         self.read_locked()?
             .conversations
             .into_iter()
@@ -121,10 +122,8 @@ impl HistoryStore {
 
     pub fn upsert(&self, record: ConversationRecord) -> Result<(), AgentError> {
         validate_record(&record)?;
-        let _guard = self
-            .writer
-            .lock()
-            .map_err(|_| AgentError::internal("History store is unavailable."))?;
+        let active_id = record.id.clone();
+        let _guard = self.lock()?;
         let mut data = self.read_locked()?;
         if let Some(existing) = data
             .conversations
@@ -134,74 +133,67 @@ impl HistoryStore {
             let mut record = record;
             record.created_at = existing.created_at;
             record.title = existing.title.clone();
+            record.pinned = existing.pinned;
             *existing = record;
         } else {
             data.conversations.push(record);
         }
-        data.conversations
-            .sort_by_key(|record| std::cmp::Reverse(record.updated_at));
-        data.conversations.truncate(MAX_CONVERSATIONS);
-        self.write_locked(&data)
+        sort_and_trim(&mut data.conversations);
+        self.write_locked(&mut data, Some(&active_id))
     }
 
     pub fn rename(&self, id: &str, title: &str) -> Result<(), AgentError> {
         let id = validate_id(id)?;
         let title = normalize_title(title)?;
-        let _guard = self
-            .writer
-            .lock()
-            .map_err(|_| AgentError::internal("History store is unavailable."))?;
+        let _guard = self.lock()?;
         let mut data = self.read_locked()?;
-        let record = data
-            .conversations
-            .iter_mut()
-            .find(|record| record.id == id)
-            .ok_or_else(|| AgentError::invalid_request("Conversation was not found."))?;
-        record.title = title;
-        record.updated_at = now();
-        self.write_locked(&data)
+        find_record_mut(&mut data, &id)?.title = title;
+        self.write_locked(&mut data, Some(&id))
+    }
+
+    pub fn pin(&self, id: &str, pinned: bool) -> Result<(), AgentError> {
+        let id = validate_id(id)?;
+        let _guard = self.lock()?;
+        let mut data = self.read_locked()?;
+        find_record_mut(&mut data, &id)?.pinned = pinned;
+        sort_and_trim(&mut data.conversations);
+        self.write_locked(&mut data, Some(&id))
     }
 
     pub fn delete(&self, id: &str) -> Result<(), AgentError> {
         let id = validate_id(id)?;
-        let _guard = self
-            .writer
-            .lock()
-            .map_err(|_| AgentError::internal("History store is unavailable."))?;
+        let _guard = self.lock()?;
         let mut data = self.read_locked()?;
         let count = data.conversations.len();
         data.conversations.retain(|record| record.id != id);
         if data.conversations.len() == count {
             return Err(AgentError::invalid_request("Conversation was not found."));
         }
-        self.write_locked(&data)
+        self.write_locked(&mut data, None)
     }
 
     pub fn delete_all(&self) -> Result<(), AgentError> {
-        let _guard = self
-            .writer
-            .lock()
-            .map_err(|_| AgentError::internal("History store is unavailable."))?;
+        let _guard = self.lock()?;
         let mut data = self.read_locked()?;
         data.conversations.clear();
-        self.write_locked(&data)
+        self.write_locked(&mut data, None)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, ()>, AgentError> {
+        self.writer
+            .lock()
+            .map_err(|_| AgentError::internal("History store is unavailable."))
     }
 
     fn read_locked(&self) -> Result<HistoryFile, AgentError> {
         let Some(path) = self.path.as_ref() else {
-            return Ok(HistoryFile {
-                version: CURRENT_VERSION,
-                conversations: Vec::new(),
-            });
+            return Ok(empty_history());
         };
         let parsed = {
             let file = match fs::File::open(path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Ok(HistoryFile {
-                        version: CURRENT_VERSION,
-                        conversations: Vec::new(),
-                    });
+                    return Ok(empty_history());
                 }
                 Err(_) => {
                     return Err(AgentError::persistence_failed(
@@ -220,10 +212,7 @@ impl HistoryStore {
             }
             Err(_) => {
                 recover_corrupt(path);
-                HistoryFile {
-                    version: CURRENT_VERSION,
-                    conversations: Vec::new(),
-                }
+                empty_history()
             }
         };
         if data.version != CURRENT_VERSION {
@@ -231,48 +220,54 @@ impl HistoryStore {
         }
         data.conversations
             .retain(|record| validate_record(record).is_ok());
-        data.conversations
-            .sort_by_key(|record| std::cmp::Reverse(record.updated_at));
-        data.conversations.truncate(MAX_CONVERSATIONS);
+        sort_and_trim(&mut data.conversations);
         Ok(data)
     }
 
-    fn write_locked(&self, data: &HistoryFile) -> Result<(), AgentError> {
+    fn write_locked(
+        &self,
+        data: &mut HistoryFile,
+        protected_id: Option<&str>,
+    ) -> Result<(), AgentError> {
         let Some(path) = self.path.as_ref() else {
             return Ok(());
         };
+        let encoded = encode_history_with_budget(
+            data.version,
+            &mut data.conversations,
+            MAX_HISTORY_BYTES,
+            protected_id,
+        )?;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .ok_or_else(|| AgentError::persistence_failed("History directory is unavailable."))?;
-        fs::create_dir_all(parent).map_err(|_| {
-            AgentError::persistence_failed("History directory could not be created.")
+        fs::create_dir_all(parent).map_err(|error| {
+            classify_write_io_error(&error, "History directory could not be created.")
         })?;
         let temporary = path.with_extension(format!("json.tmp-{}", std::process::id()));
         let result = (|| {
-            let file = fs::File::create(&temporary).map_err(|_| {
-                AgentError::persistence_failed("History temporary file could not be created.")
+            let file = fs::File::create(&temporary).map_err(|error| {
+                classify_write_io_error(&error, "History temporary file could not be created.")
             })?;
             let mut writer = BufWriter::new(file);
-            serde_json::to_writer(&mut writer, data).map_err(|error| {
-                if error.is_io() {
-                    AgentError::persistence_failed("History temporary file could not be written.")
-                } else {
-                    AgentError::persistence_failed("History could not be encoded.")
-                }
+            writer.write_all(&encoded).map_err(|error| {
+                classify_write_io_error(&error, "History temporary file could not be written.")
             })?;
-            writer.flush().map_err(|_| {
-                AgentError::persistence_failed("History temporary file could not be written.")
+            writer.flush().map_err(|error| {
+                classify_write_io_error(&error, "History temporary file could not be written.")
             })?;
-            let file = writer.into_inner().map_err(|_| {
-                AgentError::persistence_failed("History temporary file could not be flushed.")
+            let file = writer.into_inner().map_err(|error| {
+                classify_write_io_error(
+                    error.error(),
+                    "History temporary file could not be flushed.",
+                )
             })?;
-            file.sync_all().map_err(|_| {
-                AgentError::persistence_failed("History temporary file could not be flushed.")
+            file.sync_all().map_err(|error| {
+                classify_write_io_error(&error, "History temporary file could not be flushed.")
             })?;
             drop(file);
-            commit_file(&temporary, path)?;
-            Ok(())
+            commit_file(&temporary, path)
         })();
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
@@ -355,7 +350,30 @@ pub fn record_from_snapshot(
         created_at: now(),
         updated_at: now(),
         interrupted,
+        pinned: false,
     })
+}
+
+fn empty_history() -> HistoryFile {
+    HistoryFile {
+        version: CURRENT_VERSION,
+        conversations: Vec::new(),
+    }
+}
+
+fn find_record_mut<'a>(
+    data: &'a mut HistoryFile,
+    id: &str,
+) -> Result<&'a mut ConversationRecord, AgentError> {
+    data.conversations
+        .iter_mut()
+        .find(|record| record.id == id)
+        .ok_or_else(|| AgentError::invalid_request("Conversation was not found."))
+}
+
+fn sort_and_trim(conversations: &mut Vec<ConversationRecord>) {
+    conversations.sort_by_key(|record| (!record.pinned, std::cmp::Reverse(record.updated_at)));
+    conversations.truncate(MAX_CONVERSATIONS);
 }
 
 fn migrate(data: HistoryFile) -> Result<HistoryFile, AgentError> {
@@ -465,6 +483,7 @@ mod tests {
             created_at: 1,
             updated_at: 1,
             interrupted: false,
+            pinned: false,
         }
     }
 
@@ -576,23 +595,33 @@ mod tests {
     }
 
     #[test]
-    fn list_summaries_carry_a_truncated_preview_of_the_first_message() {
+    fn list_summaries_carry_a_truncated_preview_of_the_latest_answer_or_message() {
         let path = temp_path("preview").join("history.json");
         let store = HistoryStore::file(path.clone());
         let mut record = record("one");
-        record.messages.insert(
-            0,
-            ChatMessage {
-                id: "0:user".into(),
-                role: "user".into(),
-                text: "x".repeat(200),
-            },
-        );
-        record.messages[1].text = "Second question".into();
+        record.messages.push(ChatMessage {
+            id: "1:assistant".into(),
+            role: "assistant".into(),
+            text: "x".repeat(200),
+        });
         store.upsert(record).unwrap();
         let summary = &store.list().unwrap()[0];
         assert_eq!(summary.preview.chars().count(), MAX_TITLE_CHARS);
         assert_eq!(summary.message_count, 2);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn rename_preserves_original_updated_at_timestamp() {
+        let path = temp_path("rename-ts").join("history.json");
+        let store = HistoryStore::file(path.clone());
+        let mut old = record("older");
+        old.updated_at = 1_700_000_000;
+        store.upsert(old).unwrap();
+        store.rename("older", "Renamed older chat").unwrap();
+        let reopened = store.open("older").unwrap();
+        assert_eq!(reopened.title, "Renamed older chat");
+        assert_eq!(reopened.updated_at, 1_700_000_000);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -725,6 +754,90 @@ mod tests {
         assert!(!markdown.contains("threadId"));
         assert!(!markdown.contains("cwd"));
 
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_history_without_pinned_field_defaults_to_unpinned() {
+        let path = temp_path("legacy-pinned").join("history.json");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let legacy = r#"{
+            "version": 1,
+            "conversations": [{
+                "id": "legacy-1",
+                "title": "Legacy chat",
+                "provider": "codex",
+                "model": null,
+                "thinkingEffort": null,
+                "messages": [{"id": "1:user", "role": "user", "text": "Hello"}],
+                "createdAt": 100,
+                "updatedAt": 200,
+                "interrupted": false
+            }]
+        }"#;
+        fs::write(&path, legacy).unwrap();
+        let store = HistoryStore::file(path.clone());
+        let opened = store.open("legacy-1").unwrap();
+        assert!(!opened.pinned);
+        assert!(!store.list().unwrap()[0].pinned);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn pin_preserves_updated_at_and_upsert_preserves_pinned_state() {
+        let path = temp_path("pin-preserve").join("history.json");
+        let store = HistoryStore::file(path.clone());
+        let mut item = record("pinned-one");
+        item.updated_at = 1_700_000_500;
+        store.upsert(item).unwrap();
+        store.pin("pinned-one", true).unwrap();
+
+        let opened = store.open("pinned-one").unwrap();
+        assert!(opened.pinned);
+        assert_eq!(opened.updated_at, 1_700_000_500);
+
+        let mut updated = record("pinned-one");
+        updated.updated_at = 1_700_000_900;
+        updated.pinned = false;
+        store.upsert(updated).unwrap();
+        let after_upsert = store.open("pinned-one").unwrap();
+        assert!(after_upsert.pinned);
+        assert_eq!(after_upsert.updated_at, 1_700_000_900);
+
+        store.pin("pinned-one", false).unwrap();
+        assert!(!store.open("pinned-one").unwrap().pinned);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn pinned_conversations_sort_first_and_survive_fifo_eviction() {
+        let path = temp_path("pin-eviction").join("history.json");
+        let store = HistoryStore::file(path.clone());
+        let mut pinned_old = record("pinned-old");
+        pinned_old.updated_at = 1;
+        store.upsert(pinned_old).unwrap();
+        store.pin("pinned-old", true).unwrap();
+
+        let mut pinned_mid = record("pinned-mid");
+        pinned_mid.updated_at = 50;
+        store.upsert(pinned_mid).unwrap();
+        store.pin("pinned-mid", true).unwrap();
+
+        for idx in 1..=(MAX_CONVERSATIONS + 5) {
+            let mut item = record(&format!("chat-{idx}"));
+            item.updated_at = 100 + idx as u64;
+            store.upsert(item).unwrap();
+        }
+
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), MAX_CONVERSATIONS);
+        assert_eq!(listed[0].id, "pinned-mid");
+        assert!(listed[0].pinned);
+        assert_eq!(listed[1].id, "pinned-old");
+        assert!(listed[1].pinned);
+        assert_eq!(listed[2].id, format!("chat-{}", MAX_CONVERSATIONS + 5));
+        assert!(!listed[2].pinned);
+        assert!(!listed.iter().any(|item| item.id == "chat-1"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

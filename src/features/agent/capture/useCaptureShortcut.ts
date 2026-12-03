@@ -5,15 +5,18 @@ import {
   configureTextCaptureShortcut,
 } from "../../../platform/tauri/capture-staged";
 import { nativeAvailable } from "../../../platform/tauri/runtime";
-import { DEFAULT_CAPTURE_SHORTCUT, DEFAULT_TEXT_CAPTURE_SHORTCUT } from "./shortcut-keys";
+import {
+  DEFAULT_CAPTURE_SHORTCUT,
+  DEFAULT_TEXT_CAPTURE_SHORTCUT,
+  loadCaptureShortcut,
+  markCaptureShortcutsMigrated,
+} from "./shortcut-keys";
+import { useCaptureMouseTrigger } from "./useCaptureMouseTrigger";
 import { useCaptureSource } from "./useCaptureSource";
+import { useConfiguredShortcutSlot, useQuickAnswerSettings } from "./useQuickAnswerSettings";
 
 function savedShortcut(key: string, fallback: string): string {
-  try {
-    return localStorage.getItem(key) || fallback;
-  } catch {
-    return fallback;
-  }
+  return loadCaptureShortcut(key, fallback);
 }
 
 function savedAutoSend(): boolean {
@@ -47,43 +50,9 @@ function useTargetTitle() {
   return { targetTitle, targetWarning, targetPending, refreshTarget };
 }
 
-function useTextAndAutoSendCapture(
-  sourceReady: boolean,
-  sourcePending: boolean,
-  savingCapture: boolean,
-  setSavingCapture: (saving: boolean) => void,
-  setCaptureMessage: (message: string) => void,
-) {
-  const [textShortcut, setTextShortcut] = useState(() =>
-    savedShortcut("otto.capture.textShortcut", DEFAULT_TEXT_CAPTURE_SHORTCUT),
-  );
+function useAutoSendCapture(setCaptureMessage: (message: string) => void) {
   const [autoSend, setAutoSendState] = useState<boolean>(savedAutoSend);
-  const registeredTextShortcut = useRef(textShortcut);
   const initialAutoSend = useRef(autoSend);
-
-  const saveTextShortcut = useCallback(
-    async (next?: string) => {
-      const value = next ?? textShortcut;
-      if (!nativeAvailable || !sourceReady || sourcePending || savingCapture) return;
-      setSavingCapture(true);
-      try {
-        await configureTextCaptureShortcut(value);
-        setTextShortcut(value);
-        registeredTextShortcut.current = value;
-        try {
-          localStorage.setItem("otto.capture.textShortcut", value);
-          setCaptureMessage("Selected text shortcut active.");
-        } catch {
-          setCaptureMessage("Selected text shortcut active; preference could not be saved.");
-        }
-      } catch (cause) {
-        setCaptureMessage(String(cause));
-      } finally {
-        setSavingCapture(false);
-      }
-    },
-    [savingCapture, setCaptureMessage, setSavingCapture, sourcePending, sourceReady, textShortcut],
-  );
 
   const setAutoSend = useCallback(
     async (next: boolean) => {
@@ -100,32 +69,37 @@ function useTextAndAutoSendCapture(
     [setCaptureMessage],
   );
 
-  return {
-    textShortcut,
-    setTextShortcut,
-    saveTextShortcut,
-    autoSend,
-    setAutoSend,
-    registeredTextShortcut,
-    initialAutoSend,
-  };
+  return { autoSend, setAutoSend, initialAutoSend };
 }
 
-export function useCaptureShortcut() {
+export function useCaptureShortcut(notchExpanded = false) {
   const [captureMessage, setCaptureMessage] = useState("");
   const target = useTargetTitle();
   const { source, selectSource, sourceReady, sourcePending } = useCaptureSource(setCaptureMessage);
+  const mouse = useCaptureMouseTrigger(setCaptureMessage);
   const [shortcut, setShortcut] = useState(() =>
     savedShortcut("otto.capture.shortcut", DEFAULT_CAPTURE_SHORTCUT),
   );
   const [savingCapture, setSavingCapture] = useState(false);
-  const extra = useTextAndAutoSendCapture(
+  const { autoSend, setAutoSend, initialAutoSend } = useAutoSendCapture(setCaptureMessage);
+  const slotShared = {
     sourceReady,
     sourcePending,
     savingCapture,
     setSavingCapture,
     setCaptureMessage,
-  );
+  };
+  const textSlot = useConfiguredShortcutSlot({
+    ...slotShared,
+    storageKey: "otto.capture.textShortcut",
+    defaultValue: DEFAULT_TEXT_CAPTURE_SHORTCUT,
+    label: "Selected text shortcut",
+    configure: configureTextCaptureShortcut,
+  });
+  const quickAnswer = useQuickAnswerSettings({ notchExpanded, ...slotShared });
+  useEffect(() => {
+    markCaptureShortcutsMigrated();
+  }, []);
   const registeredShortcut = useRef(shortcut);
   const registered = useRef(false);
 
@@ -133,15 +107,15 @@ export function useCaptureShortcut() {
     if (!nativeAvailable || !sourceReady || registered.current) return;
     registered.current = true;
     setSavingCapture(true);
-    void configureCaptureAutoSend(extra.initialAutoSend.current).catch(() => {});
-    void configureTextCaptureShortcut(extra.registeredTextShortcut.current).catch(() => {});
+    void configureCaptureAutoSend(initialAutoSend.current).catch(() => {});
+    void configureTextCaptureShortcut(textSlot.initial.current).catch(() => {});
     void configureCaptureShortcut(registeredShortcut.current)
       .catch((cause: unknown) => {
         registered.current = false;
         setCaptureMessage(String(cause));
       })
       .finally(() => setSavingCapture(false));
-  }, [extra.initialAutoSend, extra.registeredTextShortcut, sourceReady]);
+  }, [initialAutoSend, sourceReady, textSlot.initial]);
 
   const saveShortcut = useCallback(
     async (next?: string) => {
@@ -176,11 +150,12 @@ export function useCaptureShortcut() {
     sourcePending,
     shortcut,
     setShortcut,
-    textShortcut: extra.textShortcut,
-    setTextShortcut: extra.setTextShortcut,
-    saveTextShortcut: extra.saveTextShortcut,
-    autoSend: extra.autoSend,
-    setAutoSend: extra.setAutoSend,
+    textShortcut: textSlot.shortcut,
+    saveTextShortcut: textSlot.save,
+    autoSend,
+    setAutoSend,
+    ...quickAnswer,
+    ...mouse,
     captureMessage,
     savingCapture,
     available: nativeAvailable,

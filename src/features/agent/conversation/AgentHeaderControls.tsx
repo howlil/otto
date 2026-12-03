@@ -69,6 +69,41 @@ export function Identity({
   );
 }
 
+type ChatControlsProps = {
+  hasThread: boolean;
+  resetBusy: boolean;
+  gearRef: RefObject<HTMLButtonElement | null>;
+  historyRef: RefObject<HTMLButtonElement | null>;
+  onHistory: () => void;
+  onNewSession: () => void;
+  onSettings: () => void;
+  compactCircle?: boolean;
+  compactStyleLocked?: boolean;
+  onToggleCompactStyle?: () => void;
+  showTempPin?: boolean;
+  tempPinned?: boolean;
+  onToggleTempPin?: () => void;
+};
+
+function TempPinButton({ tempPinned, onToggle }: { tempPinned: boolean; onToggle: () => void }) {
+  return (
+    <IconButton
+      icon={tempPinned ? "pinOff" : "pin"}
+      size={14}
+      label={tempPinned ? "Unpin panel" : "Keep open"}
+      title={tempPinned ? "Unpin Otto (collapses when unfocused)" : "Keep Otto open side-by-side"}
+      variant="quiet"
+      aria-pressed={tempPinned}
+      className={
+        tempPinned
+          ? "shrink-0 bg-otto-selected text-otto-text hover:bg-otto-selected-hover"
+          : "shrink-0"
+      }
+      onClick={onToggle}
+    />
+  );
+}
+
 export function ChatControls({
   hasThread,
   resetBusy,
@@ -80,24 +115,19 @@ export function ChatControls({
   compactCircle,
   compactStyleLocked = false,
   onToggleCompactStyle,
-}: {
-  hasThread: boolean;
-  resetBusy: boolean;
-  gearRef: RefObject<HTMLButtonElement | null>;
-  historyRef: RefObject<HTMLButtonElement | null>;
-  onHistory: () => void;
-  onNewSession: () => void;
-  onSettings: () => void;
-  compactCircle?: boolean;
-  compactStyleLocked?: boolean;
-  onToggleCompactStyle?: () => void;
-}) {
+  showTempPin = false,
+  tempPinned = false,
+  onToggleTempPin,
+}: ChatControlsProps) {
   const blockedReason = "Finish or stop the current request first";
   const compactToggleLabel = compactCircle
     ? "Switch compact to Capsule"
     : "Switch compact to Circle";
   return (
     <>
+      {showTempPin && onToggleTempPin && (
+        <TempPinButton tempPinned={tempPinned} onToggle={onToggleTempPin} />
+      )}
       {onToggleCompactStyle && (
         <IconButton
           icon={compactCircle ? "capsuleCompact" : "circleCompact"}
@@ -112,11 +142,10 @@ export function ChatControls({
       <IconButton
         icon="history"
         label="Conversation history"
-        title={resetBusy ? blockedReason : "Conversation history"}
+        title="Conversation history"
         variant="quiet"
         ref={historyRef}
         className="shrink-0"
-        disabled={resetBusy}
         onClick={onHistory}
       />
       {hasThread && (

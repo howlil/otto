@@ -1,9 +1,11 @@
 mod agent;
+mod diagnostics;
 mod ipc;
+mod lifecycle;
 mod platform;
 mod shell;
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 use tauri::Manager;
 
 fn build_async_runtime() -> std::io::Result<tokio::runtime::Runtime> {
@@ -15,7 +17,24 @@ fn build_async_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+fn lifecycle_store(app: &tauri::App) -> lifecycle::LifecycleStore {
+    if let Some(override_path) = std::env::var_os("OTTO_LIFECYCLE_STATE_PATH")
+        && !override_path.is_empty()
+    {
+        return lifecycle::LifecycleStore::file(PathBuf::from(override_path));
+    }
+    match app.path().app_local_data_dir() {
+        Ok(path) => lifecycle::LifecycleStore::file(path.join("restricted-state.json")),
+        Err(_) => lifecycle::LifecycleStore::memory(),
+    }
+}
+
 pub fn run() {
+    #[cfg(windows)]
+    if let Some(code) = ipc::lifecycle::try_handle_cli_control() {
+        std::process::exit(code);
+    }
+
     #[cfg(windows)]
     let _instance_guard = match platform::windows::single_instance::acquire() {
         Ok(Some(guard)) => guard,
@@ -39,16 +58,25 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(ipc::notch::NotchHostState::default())
+        .manage(ipc::overlay::OverlayVisibilityState::default())
         .manage(ipc::agent::AgentSubscriptions::default())
         .invoke_handler(tauri::generate_handler![
             ipc::app::app_quit,
+            ipc::lifecycle::lifecycle_status,
+            ipc::lifecycle::lifecycle_enter_restricted,
+            ipc::lifecycle::lifecycle_restore_normal,
             ipc::shell_shortcut::shell_shortcut,
+            ipc::shell_shortcut::shell_hide_shortcut,
             ipc::overlay::overlay_protection_status,
             ipc::overlay::overlay_set_capture_protection,
+            ipc::overlay::overlay_ui_hidden,
+            ipc::overlay::overlay_set_ui_hidden,
             ipc::overlay::overlay_set_memory_mode,
             ipc::agent::agent_snapshot,
             ipc::agent::agent_history_list,
             ipc::agent::agent_history_export_markdown,
+            ipc::agent::agent_history_pin,
+            ipc::agent::agent_history_peek,
             ipc::agent::agent_history_open,
             ipc::agent::agent_history_rename,
             ipc::agent::agent_history_delete,
@@ -67,6 +95,8 @@ pub fn run() {
             ipc::agent::agent_ask,
             ipc::agent::agent_retry_last,
             ipc::agent::agent_edit_and_rerun,
+            ipc::agent::agent_fork_edit_turn,
+            ipc::agent::agent_continue_stopped,
             ipc::agent::agent_queue_followup,
             ipc::agent::agent_clear_queued_followup,
             ipc::agent::agent_respond_permission,
@@ -75,10 +105,22 @@ pub fn run() {
             ipc::agent::agent_new_chat,
             ipc::agent_capture::agent_configure_capture_shortcut,
             ipc::agent_capture::agent_configure_text_capture_shortcut,
+            ipc::quick_preview::agent_configure_quick_preview,
+            ipc::quick_preview::agent_configure_quick_preview_follow_cursor,
+            ipc::quick_preview::agent_configure_quick_preview_shortcut,
+            ipc::quick_preview::agent_configure_insert_shortcut,
+            ipc::quick_preview::agent_configure_followup_shortcut,
+            ipc::quick_preview::agent_set_notch_expanded,
             ipc::agent_capture::agent_configure_capture_source,
+            ipc::agent_capture::agent_configure_capture_mouse_trigger,
             ipc::agent_capture::agent_configure_capture_auto_send,
             ipc::agent_capture::agent_stage_image,
             ipc::agent_capture::agent_clear_staged_capture,
+            ipc::agent_capture::agent_remove_staged_capture,
+            ipc::agent_capture::agent_update_staged_text,
+            ipc::agent_capture::agent_stage_quote,
+            ipc::agent_capture::agent_stage_history_context,
+            ipc::agent_capture::agent_staged_image_preview,
             ipc::agent_capture::agent_capture_target_title,
             ipc::agent_capture::agent_capture_now,
             ipc::agent_capture::agent_insert_text,
@@ -95,15 +137,31 @@ pub fn run() {
             #[cfg(windows)]
             app.handle()
                 .plugin(tauri_plugin_updater::Builder::new().build())?;
+
+            if let Ok(path) = app.path().app_local_data_dir() {
+                diagnostics::init(path.join("otto-diagnostics.log"));
+            }
+            diagnostics::record("app", "startup", None);
+
+            let coordinator = lifecycle::LifecycleCoordinator::new(lifecycle_store(app));
+            let initially_restricted = coordinator.is_restricted();
+            let restricted_gate = coordinator.restricted_gate();
+            app.manage(coordinator);
+
+            #[cfg(windows)]
+            platform::windows::capture::set_automation_suspended(initially_restricted);
+
             let agent = match app.path().app_local_data_dir() {
                 Ok(path) => agent::AgentRuntime::persistent_with_history(
                     path.join("agent-active.marker"),
                     path.join("conversations.json"),
                 ),
                 Err(_) => agent::AgentRuntime::new(),
-            };
+            }
+            .with_restricted_gate(restricted_gate);
             ipc::agent::start_recovery_observer(&agent);
             app.manage(agent);
+
             #[cfg(windows)]
             {
                 let handle = app.handle().clone();
@@ -115,6 +173,7 @@ pub fn run() {
                 app.manage(platform::windows::otto_os::start(
                     handle,
                     hwnd,
+                    initially_restricted,
                     move |presence| {
                         hwnd.is_some_and(|hwnd| {
                             ipc::notch_follow::follow(&follower, hwnd, presence)
@@ -123,14 +182,46 @@ pub fn run() {
                 ));
             }
             #[cfg(windows)]
-            app.manage(platform::windows::capture::start_hotkey(
-                app.handle().clone(),
-            ));
+            {
+                let preview_handle = app.handle().clone();
+                let preview = platform::windows::capture::QuickPreviewOverlay::start_with_handler(
+                    std::sync::Arc::new(move |action| {
+                        ipc::quick_preview::handle_quick_preview_action(&preview_handle, action);
+                    }),
+                );
+                if initially_restricted {
+                    let _ = preview.set_restricted(true);
+                }
+                app.manage(preview);
+                ipc::quick_preview::start_quick_preview_observer(
+                    app.handle().clone(),
+                    app.state::<agent::AgentRuntime>().inner(),
+                );
+                app.manage(platform::windows::capture::start_hotkey(
+                    app.handle().clone(),
+                    initially_restricted,
+                ));
+            }
             #[cfg(windows)]
             {
                 app.manage(platform::windows::shell_shortcut::start(
                     app.handle().clone(),
+                    initially_restricted,
                 )?);
+            }
+            #[cfg(windows)]
+            {
+                let control_handler = std::sync::Arc::new(ipc::lifecycle::AppControlHandler::new(
+                    app.handle().clone(),
+                ));
+                if let Ok(control_host) =
+                    platform::windows::control_host::LifecycleControlHost::start(
+                        control_handler,
+                        initially_restricted,
+                    )
+                {
+                    app.manage(control_host);
+                }
             }
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(windows)]
@@ -138,16 +229,22 @@ pub fn run() {
                     if let Err(error) = platform::windows::overlay::configure(&window) {
                         eprintln!("Otto capture protection unavailable: {error}");
                     }
+                    platform::windows::memory::install_process_failed_handler(&window);
+                    if initially_restricted {
+                        let _ = platform::windows::overlay::hide_overlay_window(&window);
+                        let _ = platform::windows::memory::suspend_webview(&window);
+                    }
                 }
             }
             Ok(())
         })
         .build(tauri::generate_context!())
         .expect("failed to start Otto")
-        .run(|_app, _event| {
-            #[cfg(target_os = "macos")]
-            if matches!(_event, tauri::RunEvent::Exit) {
-                _app.unmanage::<platform::macos::display::DisplayWatch>();
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                tauri::async_runtime::block_on(ipc::lifecycle::shutdown_runtime(app));
+                #[cfg(target_os = "macos")]
+                app.unmanage::<platform::macos::display::DisplayWatch>();
             }
         });
 }

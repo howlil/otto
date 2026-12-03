@@ -1,10 +1,34 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import type { AgentConversationDetail, AgentConversationSummary } from "../../../platform/tauri";
 import { StatusMessage, useTransitionActive } from "../../../shared/ui";
+import type { AgentHistoryModel } from "../model/view-model";
 import { filterConversations, normalizeTitle, orderConversations } from "./history-model";
 import { HistoryDeleteAllPrompt } from "./HistoryDeleteAllPrompt";
 import { HistoryRows } from "./HistoryRows";
 import { HistoryEmptyState, HistoryToolbar } from "./HistoryToolbar";
-import type { AgentHistoryModel } from "../model/view-model";
+
+const ERROR_BOX =
+  "mb-2.5 rounded-otto-panel border border-otto-danger bg-otto-field-deep p-2.5 text-otto-danger-detail";
+
+type RowEdit =
+  | { kind: "rename"; id: string; draft: string }
+  | { kind: "confirm"; id: string }
+  | null;
+
+export type HistoryProps = {
+  history: AgentHistoryModel & {
+    pin?: (id: string, pinned: boolean) => Promise<boolean>;
+    peek?: (id: string) => Promise<AgentConversationDetail | null>;
+  };
+  activeConversationId?: string | null;
+  busy: boolean;
+  onDone: (openedQuery?: string) => void;
+  onMeasured: (height: number) => void;
+  onPin?: (id: string, pinned: boolean) => void;
+  onPeek?: (id: string) => Promise<AgentConversationDetail | null>;
+  onAttachContext?: (id: string) => void;
+  onQuoteMessage?: (text: string) => void;
+};
 
 function useHistoryViewportMeasure(
   active: boolean,
@@ -25,57 +49,101 @@ function useHistoryViewportMeasure(
   }, [active, viewport, onMeasured]);
 }
 
-function useHistoryRowState(history: AgentHistoryModel) {
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [titleDraft, setTitleDraft] = useState("");
-  const [confirmId, setConfirmId] = useState<string | null>(null);
-  const [confirmAll, setConfirmAll] = useState(false);
+function HistoryListSection(
+  props: HistoryProps & {
+    rows: AgentConversationSummary[];
+    confirmAll: boolean;
+    setConfirmAll: (next: boolean) => void;
+  },
+) {
+  const { history, activeConversationId = null, busy, onDone, rows } = props;
+  const [edit, setEdit] = useState<RowEdit>(null);
   const renameInput = useRef<HTMLInputElement>(null);
+  const renamingId = edit?.kind === "rename" ? edit.id : null;
+  const confirmId = edit?.kind === "confirm" ? edit.id : null;
+  const titleDraft = edit?.kind === "rename" ? edit.draft : "";
 
   useEffect(() => {
     if (renamingId) renameInput.current?.focus({ preventScroll: true });
   }, [renamingId]);
 
-  const commitRename = (id: string) => {
-    setRenamingId(null);
-    if (normalizeTitle(titleDraft)) void history.rename(id, titleDraft);
-  };
+  const disabled = busy || history.pending;
+  const pinFn =
+    props.onPin ??
+    (history.pin ? (id: string, p: boolean) => void history.pin?.(id, p) : undefined);
 
-  return {
-    renamingId,
-    setRenamingId,
-    titleDraft,
-    setTitleDraft,
-    confirmId,
-    setConfirmId,
-    confirmAll,
-    setConfirmAll,
-    renameInput,
-    commitRename,
-  };
+  return (
+    <div className="min-w-0">
+      {props.confirmAll && history.conversations.length > 0 && (
+        <HistoryDeleteAllPrompt
+          disabled={disabled}
+          onConfirm={async () => {
+            if (await history.removeAll()) props.setConfirmAll(false);
+          }}
+          onCancel={() => props.setConfirmAll(false)}
+        />
+      )}
+      {history.error && (
+        <StatusMessage
+          tone="error"
+          className={ERROR_BOX}
+          action={{ label: "Retry", onClick: () => void history.refresh() }}
+        >
+          {history.error}
+        </StatusMessage>
+      )}
+      {!history.error && rows.length === 0 && (
+        <HistoryEmptyState
+          hasQuery={history.query.trim().length > 0}
+          onClearSearch={() => history.setQuery("")}
+        />
+      )}
+      <HistoryRows
+        rows={rows}
+        activeConversationId={activeConversationId}
+        exportedId={history.exportedId}
+        now={Date.now()}
+        disabled={disabled}
+        busy={busy}
+        pending={history.pending}
+        titleDraft={titleDraft}
+        renameInput={renameInput}
+        renamingId={renamingId}
+        confirmId={confirmId}
+        onDraft={(draft) => setEdit((cur) => (cur?.kind === "rename" ? { ...cur, draft } : cur))}
+        onOpen={(id) => {
+          const trimmed = history.query.trim();
+          void history.open(id).then((opened) => opened && onDone(trimmed || undefined));
+        }}
+        onExport={history.exportMarkdown ? (id) => void history.exportMarkdown?.(id) : undefined}
+        onPin={pinFn}
+        onPeek={props.onPeek ?? history.peek}
+        onAttachContext={props.onAttachContext}
+        onQuoteMessage={props.onQuoteMessage}
+        onStartRename={(c) => setEdit({ kind: "rename", id: c.id, draft: c.title })}
+        onCommitRename={(id) => {
+          setEdit(null);
+          if (normalizeTitle(titleDraft)) void history.rename(id, titleDraft);
+        }}
+        onCancelRename={() => setEdit(null)}
+        onStartDelete={(id) => setEdit({ kind: "confirm", id })}
+        onConfirmDelete={(id) => {
+          setEdit(null);
+          void history.remove(id);
+        }}
+        onCancelDelete={() => setEdit(null)}
+      />
+    </div>
+  );
 }
 
-export function History({
-  history,
-  activeConversationId = null,
-  busy,
-  onDone,
-  onMeasured,
-}: {
-  history: AgentHistoryModel;
-  activeConversationId?: string | null;
-  busy: boolean;
-  onDone: () => void;
-  onMeasured: (height: number) => void;
-}) {
+export function History(props: HistoryProps) {
+  const { history, busy, onMeasured } = props;
   const active = useTransitionActive();
-  const rowState = useHistoryRowState(history);
+  const [confirmAll, setConfirmAll] = useState(false);
   const viewport = useRef<HTMLDivElement>(null);
   const ordered = orderConversations(history.conversations);
   const rows = history.serverFiltered ? ordered : filterConversations(ordered, history.query);
-  const disabled = busy || history.pending;
-  const now = Date.now();
-
   useHistoryViewportMeasure(active, viewport, onMeasured);
 
   return (
@@ -88,72 +156,18 @@ export function History({
         totalCount={history.conversations.length}
         matchedCount={rows.length}
         onRefresh={() => void history.refresh()}
-        onDeleteAll={() => rowState.setConfirmAll(true)}
+        onDeleteAll={() => setConfirmAll(true)}
       />
       <div
         ref={viewport}
         className="otto-scrollbar-hidden min-h-0 min-w-0 flex-1 overflow-y-auto px-[15px] pb-3 [overscroll-behavior:contain]"
       >
-        <div className="min-w-0">
-          {rowState.confirmAll && history.conversations.length > 0 && (
-            <HistoryDeleteAllPrompt
-              disabled={disabled}
-              onConfirm={async () => {
-                if (await history.removeAll()) rowState.setConfirmAll(false);
-              }}
-              onCancel={() => rowState.setConfirmAll(false)}
-            />
-          )}
-          {history.error && (
-            <StatusMessage
-              tone="error"
-              className="mb-2.5 rounded-otto-panel border border-otto-danger bg-otto-field-deep p-2.5 text-otto-danger-detail"
-              action={{ label: "Retry", onClick: () => void history.refresh() }}
-            >
-              {history.error}
-            </StatusMessage>
-          )}
-          {!history.error && rows.length === 0 && (
-            <HistoryEmptyState
-              hasQuery={history.query.trim().length > 0}
-              onClearSearch={() => history.setQuery("")}
-            />
-          )}
-          <HistoryRows
-            rows={rows}
-            activeConversationId={activeConversationId}
-            exportedId={history.exportedId}
-            now={now}
-            disabled={disabled}
-            titleDraft={rowState.titleDraft}
-            renameInput={rowState.renameInput}
-            renamingId={rowState.renamingId}
-            confirmId={rowState.confirmId}
-            onDraft={rowState.setTitleDraft}
-            onOpen={(id) => {
-              void history.open(id).then((opened) => opened && onDone());
-            }}
-            onExport={
-              history.exportMarkdown ? (id) => void history.exportMarkdown?.(id) : undefined
-            }
-            onStartRename={(conversation) => {
-              rowState.setConfirmId(null);
-              rowState.setTitleDraft(conversation.title);
-              rowState.setRenamingId(conversation.id);
-            }}
-            onCommitRename={rowState.commitRename}
-            onCancelRename={() => rowState.setRenamingId(null)}
-            onStartDelete={(id) => {
-              rowState.setRenamingId(null);
-              rowState.setConfirmId(id);
-            }}
-            onConfirmDelete={(id) => {
-              rowState.setConfirmId(null);
-              void history.remove(id);
-            }}
-            onCancelDelete={() => rowState.setConfirmId(null)}
-          />
-        </div>
+        <HistoryListSection
+          {...props}
+          rows={rows}
+          confirmAll={confirmAll}
+          setConfirmAll={setConfirmAll}
+        />
       </div>
     </section>
   );

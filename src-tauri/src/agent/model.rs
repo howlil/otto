@@ -2,11 +2,11 @@ use super::activity::ActivitySnapshot;
 use super::capture_types::CapturedImage;
 use super::permission::{PendingPermissionSnapshot, PermissionDecision};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 #[cfg(windows)]
 use std::sync::Arc;
 #[cfg(windows)]
 use std::sync::atomic::AtomicBool;
+use std::{collections::BTreeMap, path::PathBuf};
 use tokio::sync::{oneshot, watch};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
@@ -249,6 +249,23 @@ pub(crate) fn now_millis() -> u64 {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageAttachmentSummary {
+    pub kind: String,
+    pub label: String,
+    pub preview: String,
+    pub ephemeral: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextContinuity {
+    pub mode: String,
+    pub included_messages: usize,
+    pub total_messages: usize,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
@@ -265,6 +282,10 @@ pub struct Snapshot {
     pub usage: Option<UsageSnapshot>,
     pub rate_limits: Vec<ProviderRateLimit>,
     pub messages: Vec<ChatMessage>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub turn_attachments: BTreeMap<String, Vec<MessageAttachmentSummary>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuity: Option<ContextContinuity>,
     pub activity: Vec<ActivitySnapshot>,
     pub capture: CaptureSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -340,6 +361,14 @@ pub struct StagedCaptureSnapshot {
     pub source: String,
     pub label: String,
     pub preview: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_data_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_message_ids: Vec<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -350,6 +379,8 @@ pub struct CaptureSnapshot {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub staged: Option<StagedCaptureSnapshot>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_items: Vec<StagedCaptureSnapshot>,
 }
 
 impl Default for CaptureSnapshot {
@@ -359,6 +390,7 @@ impl Default for CaptureSnapshot {
             phase: "idle".into(),
             error: None,
             staged: None,
+            staged_items: Vec::new(),
         }
     }
 }

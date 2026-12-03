@@ -5,8 +5,8 @@ import type { SettingsTab } from "../features/shell";
 export const settingsTabs: ReadonlyArray<{ id: SettingsTab; label: string; icon: IconName }> = [
   { id: "assistant", label: "Assistant", icon: "assistant" },
   { id: "capture", label: "Capture", icon: "camera" },
-  { id: "behavior", label: "Behavior", icon: "behavior" },
-  { id: "position", label: "Position", icon: "position" },
+  { id: "shortcuts", label: "Shortcuts", icon: "keyboard" },
+  { id: "appearance", label: "Appearance", icon: "palette" },
   { id: "general", label: "General", icon: "general" },
 ];
 
@@ -37,7 +37,7 @@ export function SettingsNav({
       <ActiveIndicatorGroup
         activeKey={tab}
         className="flex flex-col gap-1"
-        indicatorClassName="rounded-otto-control bg-otto-control-deep"
+        indicatorClassName="rounded-otto-control border border-otto-line-mid bg-otto-selected before:absolute before:bottom-1.5 before:left-1 before:top-1.5 before:w-[2px] before:rounded-full before:bg-otto-text"
       >
         {settingsTabs.map(({ id, label, icon }) => (
           <button
@@ -46,7 +46,7 @@ export function SettingsNav({
             data-active-key={id}
             aria-current={tab === id ? "page" : undefined}
             onClick={() => onSelect(id)}
-            className={`relative z-[1] flex h-8 w-full items-center gap-2 rounded-otto-control border-0 bg-transparent px-2.5 text-left text-otto-sm font-medium transition-colors duration-[var(--otto-selection-duration)] ease-otto focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-otto-input-selected ${tab === id ? "text-otto-text" : "text-otto-label-muted hover:text-otto-text"}`}
+            className={`relative z-[1] flex h-8 w-full items-center gap-2 rounded-otto-control border-0 bg-transparent pl-3 pr-2 text-left text-otto-sm font-medium transition-colors duration-[var(--otto-selection-duration)] ease-otto focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-otto-input-selected ${tab === id ? "text-otto-text" : "text-otto-label-muted hover:text-otto-text"}`}
           >
             <Icon name={icon} size={14} className="shrink-0" />
             <span className="truncate">{label}</span>

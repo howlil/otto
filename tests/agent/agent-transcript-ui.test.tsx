@@ -553,7 +553,7 @@ describe("Slice 3 conversation controls and output ergonomics", () => {
     expect(edited).toEqual([["1:user", "Refined first question"]]);
   });
 
-  test("stopped partial answers keep text with Stopped badge and omit Insert and completed chips", () => {
+  test("stopped partial answers keep text with Stopped badge, allow Insert, and omit completed chips", () => {
     render(
       <AgentTranscript
         agent={{
@@ -583,7 +583,7 @@ describe("Slice 3 conversation controls and output ergonomics", () => {
     expect(screen.getByText("Stopped")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Insert" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Insert" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Simpler" })).toBeNull();
   });
 

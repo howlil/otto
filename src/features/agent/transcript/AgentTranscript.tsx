@@ -1,12 +1,18 @@
-import { AgentComposer } from "../conversation/AgentComposer";
-import { chatActivityLabel } from "../model/status";
-import { CaptureAlerts, TranscriptIntro } from "./AgentEmptyState";
-import { PermissionChoiceCard } from "./PermissionChoiceCard";
-import { resolveTranscriptDisplay } from "./transcript-display";
-import { TranscriptMessages } from "./TranscriptMessages";
-import { TranscriptOutcome } from "./TranscriptOutcome";
+import { useCallback, useState } from "react";
+import type {
+  AgentConversationDetail,
+  AgentConversationSummary,
+  CaptureSource,
+  InsertFormat,
+} from "../../../platform/tauri";
 import type { AgentTranscriptModel } from "../model/view-model";
-import type { CaptureSource } from "../../../platform/tauri";
+import { CaptureAlerts } from "./AgentEmptyState";
+import { TranscriptBody } from "./TranscriptBody";
+import { TranscriptComposer } from "./TranscriptComposer";
+import { resolveTranscriptDisplay } from "./transcript-display";
+import { TranscriptSearchBar } from "./TranscriptSearchBar";
+import { TranscriptSelectionPill } from "./TranscriptSelectionPill";
+import { useTranscriptSearch } from "./useTranscriptSearch";
 import { useTranscriptViewport } from "./useTranscriptViewport";
 
 type AgentTranscriptProps = {
@@ -15,7 +21,12 @@ type AgentTranscriptProps = {
   onCapture: () => void;
   onCaptureSource?: (source: Exclude<CaptureSource, "selectedText">) => void;
   onStageImage?: (file: File) => void;
-  onInsert?: (value: string) => Promise<void>;
+  onInsert?: (value: string, format?: InsertFormat) => Promise<void>;
+  recentConversations?: AgentConversationSummary[];
+  onOpenConversation?: (id: string) => void;
+  onLoadHistoryDetail?: (id: string) => Promise<AgentConversationDetail | null>;
+  searchSeed?: string | null;
+  onConsumeSearchSeed?: () => void;
   captureActionError: string | null;
   captureSource: CaptureSource;
   reducedMotion?: boolean;
@@ -23,108 +34,86 @@ type AgentTranscriptProps = {
 };
 
 export function AgentTranscript(props: AgentTranscriptProps) {
-  const {
-    agent,
-    onConfigureCapture,
-    onCapture,
-    onCaptureSource,
-    onStageImage,
-    onInsert,
-    captureActionError,
-    captureSource,
-    reducedMotion,
-    onMeasured,
-  } = props;
+  const { agent, onInsert, captureActionError, captureSource, reducedMotion, onMeasured } = props;
+  const [editLastNonce, setEditLastNonce] = useState(0);
   const { feed, composer, onFeedScroll } = useTranscriptViewport({
     onMeasured,
     captureActionError,
     seq: agent.snapshot.seq,
   });
+  const search = useTranscriptSearch({
+    messages: agent.snapshot.messages,
+    feedRef: feed,
+    seedQuery: props.searchSeed,
+    onConsumeSeed: props.onConsumeSearchSeed,
+  });
   const view = resolveTranscriptDisplay(agent);
+  const onEditLastPrompt = useCallback(() => setEditLastNonce((n) => n + 1), []);
+  const { stageQuote } = agent;
+  const onQuoteSelection = useCallback(
+    (text: string) => {
+      void stageQuote?.(text);
+    },
+    [stageQuote],
+  );
 
   return (
     <>
-      <div
-        className="otto-scrollbar-hidden min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-[18px] pb-[9px] pt-[7px] [overscroll-behavior:contain]"
-        ref={feed}
-        role="log"
-        onScroll={onFeedScroll}
-      >
-        <div className="flex min-w-0 flex-col gap-[11px]">
-          <TranscriptIntro
+      <div className="relative flex min-h-0 flex-1 flex-col">
+        <TranscriptSearchBar
+          open={search.open}
+          query={search.query}
+          matchCount={search.matchCount}
+          activeMatchIndex={search.activeMatchIndex}
+          onQueryChange={search.onQueryChange}
+          onPrev={search.onPrev}
+          onNext={search.onNext}
+          onClose={search.onClose}
+        />
+        <div
+          className="otto-scrollbar-hidden min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-[18px] pb-[9px] pt-[7px] [overscroll-behavior:contain]"
+          ref={feed}
+          role="log"
+          onScroll={onFeedScroll}
+        >
+          <TranscriptBody
             agent={agent}
-            showOnboarding={view.showOnboarding}
-            showEmptyState={view.showEmptyState}
+            view={view}
+            highlightedMessageId={search.activeMessageId}
+            editLastNonce={editLastNonce}
+            recentConversations={props.recentConversations}
             reducedMotion={reducedMotion}
-          />
-          <TranscriptMessages
-            snapshot={agent.snapshot}
-            busy={agent.busy}
-            canAct={view.canAct}
-            activity={chatActivityLabel(
-              agent.snapshot.status,
-              agent.snapshot.capture.phase,
-              agent.readiness.status,
-            )}
+            onOpenConversation={props.onOpenConversation}
             onInsert={onInsert}
-            onRetry={agent.retryLast}
-            onEditPrompt={agent.editPrompt}
-            onFollowupChip={agent.sendFollowupChip}
-          />
-          {agent.snapshot.pendingPermission && (
-            <PermissionChoiceCard
-              permission={agent.snapshot.pendingPermission}
-              onRespond={agent.respondPermission}
-            />
-          )}
-          <TranscriptOutcome
-            snapshot={agent.snapshot}
-            canRetry={view.canAct}
-            onRetry={agent.retryLast}
-            issue={view.issue}
-            issueTitle={view.issueTitle}
-            errorKind={view.displayedErrorKind}
-            retryConnection={agent.retryConnection}
-            refreshProvider={agent.refreshProvider}
-            clearError={agent.clearError}
           />
         </div>
+        {stageQuote && (
+          <TranscriptSelectionPill
+            containerRef={feed}
+            onQuoteSelection={onQuoteSelection}
+            onInsertSelection={onInsert ? (text) => onInsert(text, "plain") : undefined}
+            disabled={agent.captureBusy}
+          />
+        )}
       </div>
       <CaptureAlerts
         captureFailure={view.captureFailure}
         captureActionError={captureActionError}
         captureSource={captureSource}
-        onCapture={onCapture}
-        onConfigureCapture={onConfigureCapture}
+        onCapture={props.onCapture}
+        onConfigureCapture={props.onConfigureCapture}
       />
-      <AgentComposer
+      <TranscriptComposer
+        agent={agent}
+        view={view}
         composerRef={composer}
-        imageTransport={agent.readiness.imageTransport}
         captureSource={captureSource}
-        provider={agent.snapshot.provider}
-        draft={agent.draft}
-        setDraft={agent.setDraft}
-        mode={agent.mode ?? "direct"}
-        onModeChange={agent.setMode}
-        stagedCapture={view.stagedCapture}
-        onClearStagedCapture={() => void agent.clearStaged?.()}
-        onQuickAction={(quickMode, quickPrompt) =>
-          void agent.runQuickAction?.(quickMode, quickPrompt)
-        }
-        onStageImage={onStageImage}
-        onCaptureSource={onCaptureSource}
-        queuedFollowup={view.queuedFollowup}
-        canQueue={view.canQueue}
-        onQueueFollowup={agent.queueFollowup}
-        onClearQueuedFollowup={agent.clearQueuedFollowup}
-        busy={agent.busy}
-        captureBusy={agent.captureBusy}
-        capturePhase={agent.snapshot.capture.phase}
-        canSend={view.canSend}
-        stopping={agent.snapshot.status === "stopping"}
-        onCapture={onCapture}
-        send={agent.send}
-        stop={agent.stop}
+        conversations={props.recentConversations}
+        onLoadHistoryDetail={props.onLoadHistoryDetail}
+        onStageImage={props.onStageImage}
+        onCaptureSource={props.onCaptureSource}
+        onCapture={props.onCapture}
+        onEditLastPrompt={onEditLastPrompt}
       />
     </>
   );

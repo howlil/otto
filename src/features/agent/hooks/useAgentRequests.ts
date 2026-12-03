@@ -27,6 +27,8 @@ type RequestActionParams = {
   thinkingEffort: string | null;
   mode: LearningMode;
   profile: AssistantProfile;
+  skipProfileOnce?: boolean;
+  resetSkipProfileOnce?: () => void;
   setMode: (mode: LearningMode) => void;
   stagedCapture?: StagedCapture | null;
   refreshProvider: () => Promise<void>;
@@ -50,6 +52,8 @@ export function useAgentRequestActions(params: RequestActionParams) {
     thinkingEffort,
     mode,
     profile,
+    skipProfileOnce = false,
+    resetSkipProfileOnce,
     setMode,
     stagedCapture,
     refreshProvider,
@@ -77,8 +81,10 @@ export function useAgentRequestActions(params: RequestActionParams) {
           thinkingEffort,
           mode: activeMode,
           profile,
+          skipProfile: skipProfileOnce,
         });
         if (!markAccepted(request, accepted.runId)) return;
+        if (skipProfileOnce) resetSkipProfileOnce?.();
         setDraft((current) => clearAcceptedDraft(current, draftEpoch.current, request));
       } catch (reason) {
         if (submitted.current !== request) return;
@@ -96,9 +102,11 @@ export function useAgentRequestActions(params: RequestActionParams) {
       profile,
       provider,
       refreshProvider,
+      resetSkipProfileOnce,
       setDraft,
       setRequestError,
       setSubmissionPending,
+      skipProfileOnce,
       submitted,
       thinkingEffort,
     ],
@@ -138,12 +146,11 @@ export function useAgentRequestActions(params: RequestActionParams) {
   const runQuickAction = useCallback(
     async (actionMode: LearningMode, actionPrompt: string) => {
       if (busy || isRuntimePending() || submitted.current || readiness.status !== "ready") return;
-      setMode(actionMode);
       const custom = draft.trim();
       const question = custom ? `${actionPrompt}\n\n${custom}` : actionPrompt;
       await dispatchAsk(question, draft || question, actionMode);
     },
-    [busy, dispatchAsk, draft, isRuntimePending, readiness.status, setMode, submitted],
+    [busy, dispatchAsk, draft, isRuntimePending, readiness.status, submitted],
   );
 
   const stop = useCallback(async () => {

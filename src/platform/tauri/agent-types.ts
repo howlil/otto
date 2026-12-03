@@ -65,6 +65,20 @@ export type AgentConversationSummary = {
   updatedAt: number;
   messageCount: number;
   interrupted: boolean;
+  pinned?: boolean;
+};
+
+export type AgentConversationDetail = {
+  id: string;
+  title: string;
+  provider: AgentProvider;
+  model: string | null;
+  thinkingEffort: string | null;
+  messages: Array<{ id: string; role: "user" | "assistant"; text: string }>;
+  createdAt: number;
+  updatedAt: number;
+  interrupted: boolean;
+  pinned?: boolean;
 };
 
 export type AgentRateLimit = {
@@ -124,6 +138,19 @@ export type AgentTurnTiming = {
   totalMs?: number | null;
 };
 
+export type AgentMessageAttachment = {
+  kind: string;
+  label: string;
+  preview: string;
+  ephemeral: boolean;
+};
+
+export type AgentContextContinuity = {
+  mode: "native" | "reconstructed";
+  includedMessages: number;
+  totalMessages: number;
+};
+
 export type AgentSnapshot = {
   runId: number;
   seq: number;
@@ -136,6 +163,8 @@ export type AgentSnapshot = {
   usage: AgentUsage | null;
   rateLimits?: AgentRateLimit[];
   messages: Array<{ id: string; role: "user" | "assistant"; text: string }>;
+  turnAttachments?: Record<string, AgentMessageAttachment[]>;
+  continuity?: AgentContextContinuity | null;
   activity: AgentActivity[];
   capture: AgentCapture;
   queuedFollowup?: string | null;
@@ -151,4 +180,5 @@ export type AskAgentOptions = {
   thinkingEffort: string | null;
   mode?: LearningMode;
   profile?: AssistantProfile;
+  skipProfile?: boolean;
 };

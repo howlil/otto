@@ -1,65 +1,57 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 import { useAgentCapture } from "../capture/useAgentCapture";
-import { captureIsWorking } from "../model/status";
-import { useAgentHistory } from "../history/useAgentHistory";
 import { useCaptureShortcut } from "../capture/useCaptureShortcut";
+import { useAgentHistory } from "../history/useAgentHistory";
+import { captureIsWorking } from "../model/status";
+import type { AgentSnapshot } from "../../../platform/tauri/agent";
+import type { AgentViewModel } from "../model/view-model";
 import { useAgentConnection } from "./useAgentConnection";
 import { useAgentGuidance } from "./useAgentGuidance";
-import { useAgentRequestActions, useAgentSubmission, useNewAgentChat } from "./useAgentRequests";
 import { useProviderReadiness } from "./useAgentReadiness";
+import { useAgentRequestActions, useAgentSubmission, useNewAgentChat } from "./useAgentRequests";
 import { useAgentRuntimeActions } from "./useAgentRuntimeActions";
-import { useAgentRuntimePrefs } from "./useAgentRuntimePrefs";
+import { preferredSelectionFor, useAgentRuntimePrefs } from "./useAgentRuntimePrefs";
+import { useAgentSnapshotState } from "./useAgentSnapshot";
 import { useAgentTurnControls } from "./useAgentTurnControls";
-import type { AgentProvider, AgentSnapshot } from "../../../platform/tauri/agent";
-import type { AgentViewModel } from "../model/view-model";
 
 export type { AgentErrorKind, AgentViewModel } from "../model/view-model";
 
-const initial: AgentSnapshot = {
-  runId: 0,
-  seq: 0,
-  status: "idle",
-  provider: "codex",
-  threadId: null,
-  model: null,
-  thinkingEffort: null,
-  usage: null,
-  rateLimits: [],
-  messages: [],
-  activity: [],
-  capture: { requestId: 0, phase: "idle", error: null },
-  error: null,
-};
-
-export function useAgent(readinessActive: boolean, warmActive = readinessActive): AgentViewModel {
-  const capture = useCaptureShortcut();
-  const { captureNow, insertText, stageImage, clearStaged } = useAgentCapture();
+export function useAgent(
+  readinessActive: boolean,
+  warmActive = readinessActive,
+  notchExpanded = readinessActive,
+): AgentViewModel {
+  const capture = useCaptureShortcut(notchExpanded);
+  const captureOps = useAgentCapture();
+  const [skipProfileOnce, setSkipProfileOnce] = useState(false);
+  const toggleSkipProfileOnce = useCallback(() => setSkipProfileOnce((v) => !v), []);
+  const resetSkipProfileOnce = useCallback(() => setSkipProfileOnce(false), []);
   const guidance = useAgentGuidance();
-  const [snapshot, setSnapshot] = useState<AgentSnapshot>(initial);
-  const [draft, setDraft] = useState("");
-  const draftEpoch = useRef(0);
-  const editDraft = useCallback((value: string) => {
-    draftEpoch.current += 1;
-    setDraft(value);
-  }, []);
-  const [provider, setProvider] = useState<AgentProvider>("codex");
-  const providerRef = useRef<AgentProvider>(provider);
-  const updateProvider = useCallback(
-    (next: AgentProvider | ((current: AgentProvider) => AgentProvider)) => {
-      setProvider((current) => {
-        const resolved = typeof next === "function" ? next(current) : next;
-        providerRef.current = resolved;
-        return resolved;
-      });
-    },
-    [],
-  );
-  const [model, setModelValue] = useState<string | null>(null);
-  const [thinkingEffort, setThinkingEffortValue] = useState<string | null>(null);
+  const state = useAgentSnapshotState();
+  const {
+    snapshot,
+    draft,
+    setDraft,
+    draftEpoch,
+    editDraft,
+    provider,
+    providerRef,
+    updateProvider,
+    model,
+    setModelValue,
+    thinkingEffort,
+    setThinkingEffortValue,
+    receive,
+    acceptSnapshot,
+  } = state;
   const activeRun = ["starting", "streaming", "stopping"].includes(snapshot.status);
   const captureBusy = captureIsWorking(snapshot.capture.phase);
-  const providerState = useProviderReadiness(provider, model, readinessActive, warmActive);
-  const { readiness, refreshing, providers, refreshProvider, refreshPath } = providerState;
+  const { readiness, refreshing, providers, refreshProvider, refreshPath } = useProviderReadiness(
+    provider,
+    model,
+    readinessActive,
+    warmActive,
+  );
   const runtimePrefs = useAgentRuntimePrefs();
   const pinnedModels = runtimePrefs.prefs.pinnedModels[provider] ?? [];
   const togglePinnedModel = useCallback(
@@ -67,23 +59,6 @@ export function useAgent(readinessActive: boolean, warmActive = readinessActive)
     [provider, runtimePrefs.togglePinnedModel],
   );
   const installed = readiness.status === "checking" ? null : readiness.status === "ready";
-  const sequence = useRef(-1);
-  const receive = useCallback((next: AgentSnapshot) => {
-    if (next.seq < sequence.current) return false;
-    sequence.current = next.seq;
-    setSnapshot(next);
-    return true;
-  }, []);
-  const acceptSnapshot = useCallback(
-    (next: AgentSnapshot) => {
-      if (!receive(next)) return;
-      providerRef.current = next.provider;
-      setProvider(next.provider);
-      setModelValue(next.model);
-      setThinkingEffortValue(next.thinkingEffort);
-    },
-    [receive],
-  );
   const connection = useAgentConnection(receive, acceptSnapshot);
   const {
     submitted,
@@ -105,8 +80,7 @@ export function useAgent(readinessActive: boolean, warmActive = readinessActive)
     clearError: connection.clearError,
     setRequestError: connection.setRequestError,
   });
-  const busy = activeRun || runtime.pending;
-  const operationBusy = busy || submissionPending;
+  const operationBusy = activeRun || runtime.pending || submissionPending;
   const locked = operationBusy || captureBusy;
   const onHistoryOpened = useCallback(
     (next: AgentSnapshot) => {
@@ -139,13 +113,21 @@ export function useAgent(readinessActive: boolean, warmActive = readinessActive)
   };
   const actions = useAgentRequestActions({
     ...requestShared,
+    skipProfileOnce,
+    resetSkipProfileOnce,
     stagedCapture: snapshot.capture.staged ?? null,
   });
   const turnControls = useAgentTurnControls({ ...requestShared, snapshot });
+  const restorePreferredSelection = useCallback(() => {
+    const restored = preferredSelectionFor(runtimePrefs.prefs, providerRef.current);
+    setModelValue(restored.model);
+    setThinkingEffortValue(restored.effort);
+  }, [providerRef, runtimePrefs.prefs, setModelValue, setThinkingEffortValue]);
   const newSession = useNewAgentChat({
     busy: operationBusy,
     isRuntimePending: runtime.isPending,
     clearError: connection.clearError,
+    restorePreferredSelection,
     setModelValue,
     setThinkingEffortValue,
     setRequestError: connection.setRequestError,
@@ -161,10 +143,9 @@ export function useAgent(readinessActive: boolean, warmActive = readinessActive)
     togglePinnedModel,
     providers,
     capture,
-    captureNow,
-    insertText,
-    stageImage,
-    clearStaged,
+    ...captureOps,
+    skipProfileOnce,
+    toggleSkipProfileOnce,
     history,
     draft,
     setDraft: editDraft,

@@ -91,7 +91,7 @@ export async function askAgent(
   provider: AgentProvider,
   options: AskAgentOptions,
 ): Promise<AcceptedAgentRun> {
-  const { mode, profile, model, thinkingEffort } = options;
+  const { mode, profile, model, thinkingEffort, skipProfile } = options;
   return invoke<AcceptedAgentRun>("agent_ask", {
     text,
     provider,
@@ -99,6 +99,7 @@ export async function askAgent(
     thinkingEffort,
     ...(mode ? { mode } : {}),
     ...(profile ? { profile: toGuidancePayload(profile) } : {}),
+    ...(skipProfile ? { skipProfile: true } : {}),
   });
 }
 

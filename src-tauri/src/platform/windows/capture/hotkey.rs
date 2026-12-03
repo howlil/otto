@@ -1,10 +1,17 @@
 use super::{
+    hotkey_config::{
+        CaptureIntent, CaptureSource, HotkeySlotKind, HotkeySlotSet, Shortcut, capture_intent,
+        parse_shortcut,
+    },
     image::{capture_foreground, capture_full_screen, capture_scrolling, cleanup_startup_captures},
-    region::capture_region,
+    mouse_trigger::{
+        self, MouseHookGuard, MouseTriggerMode, PendingHandoffGuard, WM_MOUSE_TRIGGER_FIRE,
+    },
+    region::{capture_region, capture_region_from_mouse_trigger},
     selection::capture_selected_text,
     target::{LAST_EXTERNAL_WINDOW, WindowTarget, on_foreground, select_capture_target},
 };
-use crate::ipc::agent_capture;
+use crate::ipc::{agent_capture, quick_preview};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -14,101 +21,43 @@ use std::time::Duration;
 use windows_sys::Win32::{
     System::Threading::GetCurrentThreadId,
     UI::{
-        Accessibility::{SetWinEventHook, UnhookWinEvent},
-        Input::KeyboardAndMouse::{
-            MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
-        },
+        Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
         WindowsAndMessaging::{
             EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW, MSG, PM_NOREMOVE,
             PeekMessageW, PostThreadMessageW, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
-            WM_APP, WM_HOTKEY,
+            WM_APP, WM_HOTKEY, WM_QUIT,
         },
     },
 };
 
 const HOTKEY_ID: i32 = 0x4f54;
 const TEXT_HOTKEY_ID: i32 = 0x4f55;
+const PREVIEW_HOTKEY_ID: i32 = 0x4f56;
+const INSERT_HOTKEY_ID: i32 = 0x4f57;
+const FOLLOWUP_HOTKEY_ID: i32 = 0x4f62;
+const ALL_HOTKEY_IDS: [i32; 5] = [
+    HOTKEY_ID,
+    TEXT_HOTKEY_ID,
+    PREVIEW_HOTKEY_ID,
+    INSERT_HOTKEY_ID,
+    FOLLOWUP_HOTKEY_ID,
+];
 const WM_HOTKEY_CONFIG: u32 = WM_APP + 19;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Shortcut {
-    pub(super) modifiers: u32,
-    pub(super) key: u32,
-}
 
-pub(super) fn parse_shortcut(value: &str) -> Result<Shortcut, String> {
-    let parts: Vec<&str> = value.split('+').map(str::trim).collect();
-    if !(3..=4).contains(&parts.len()) {
-        return Err("Use Ctrl+Shift+O or Ctrl+Alt+O (one letter key).".into());
-    }
-    let mut modifiers = MOD_NOREPEAT;
-    let mut ctrl = false;
-    let mut alt = false;
-    let mut shift = false;
-    for modifier in &parts[..parts.len() - 1] {
-        if modifier.eq_ignore_ascii_case("ctrl") && !ctrl {
-            ctrl = true;
-            modifiers |= MOD_CONTROL;
-        } else if modifier.eq_ignore_ascii_case("alt") && !alt {
-            alt = true;
-            modifiers |= windows_sys::Win32::UI::Input::KeyboardAndMouse::MOD_ALT;
-        } else if modifier.eq_ignore_ascii_case("shift") && !shift {
-            shift = true;
-            modifiers |= MOD_SHIFT;
-        } else {
-            return Err("Use unique Ctrl, Alt and Shift modifiers only.".into());
-        }
-    }
-    if !ctrl || !(alt || shift) {
-        return Err("A capture shortcut must include Ctrl and Alt or Shift.".into());
-    }
-    let key = parts[parts.len() - 1];
-    if key.len() != 1 || !key.as_bytes()[0].is_ascii_alphabetic() {
-        return Err("Choose one letter from A to Z for the capture key.".into());
-    }
-    Ok(Shortcut {
-        modifiers,
-        key: key.as_bytes()[0].to_ascii_uppercase() as u32,
-    })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CaptureSource {
-    SelectedText,
-    Region,
-    Window,
-    ScrollingWindow,
-    FullScreen,
-}
-
-impl CaptureSource {
-    pub(super) fn parse(value: &str) -> Result<Self, String> {
-        match value {
-            "selectedText" => Ok(Self::SelectedText),
-            "region" => Ok(Self::Region),
-            "window" => Ok(Self::Window),
-            "scrollingWindow" => Ok(Self::ScrollingWindow),
-            "fullScreen" => Ok(Self::FullScreen),
-            _ => Err("Unknown capture source.".into()),
-        }
-    }
-}
+static HOTKEYS_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FOREGROUND_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MOUSE_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 type HotkeyReply = SyncSender<Result<(), String>>;
 
 pub(super) enum HotkeyChange {
-    Shortcut(Shortcut, HotkeyReply),
-    TextShortcut(Shortcut, HotkeyReply),
+    Slot(HotkeySlotKind, Shortcut, HotkeyReply),
     Source(CaptureSource, HotkeyReply),
+    MouseTrigger(MouseTriggerMode, HotkeyReply),
     Trigger(HotkeyReply),
     TriggerSource(CaptureSource, HotkeyReply),
-}
-
-pub(super) enum CaptureIntent {
-    SelectedText,
-    Region,
-    Window(WindowTarget),
-    ScrollingWindow(WindowTarget),
-    FullScreen,
+    Suspend(HotkeyReply),
+    Resume(HotkeyReply),
 }
 
 pub struct CaptureHotkeys {
@@ -127,23 +76,60 @@ impl CaptureHotkeys {
         self.request(|reply| HotkeyChange::TriggerSource(requested, reply))
     }
 
-    pub fn configure(&self, value: &str) -> Result<(), String> {
+    fn configure_slot(&self, kind: HotkeySlotKind, value: &str) -> Result<(), String> {
         let requested = parse_shortcut(value)?;
-        self.request(|reply| HotkeyChange::Shortcut(requested, reply))?;
-        self.armed.store(true, Ordering::SeqCst);
-        Ok(())
+        self.request(|reply| HotkeyChange::Slot(kind, requested, reply))
+    }
+
+    pub fn configure(&self, value: &str) -> Result<(), String> {
+        self.configure_slot(HotkeySlotKind::Capture, value)
     }
 
     pub fn configure_text_shortcut(&self, value: &str) -> Result<(), String> {
-        let requested = parse_shortcut(value)?;
-        self.request(|reply| HotkeyChange::TextShortcut(requested, reply))?;
-        self.armed.store(true, Ordering::SeqCst);
-        Ok(())
+        self.configure_slot(HotkeySlotKind::Text, value)
+    }
+
+    pub fn configure_preview_shortcut(&self, value: &str) -> Result<(), String> {
+        self.configure_slot(HotkeySlotKind::Preview, value)
+    }
+
+    pub fn configure_insert_shortcut(&self, value: &str) -> Result<(), String> {
+        self.configure_slot(HotkeySlotKind::Insert, value)
+    }
+
+    pub fn configure_followup_shortcut(&self, value: &str) -> Result<(), String> {
+        self.configure_slot(HotkeySlotKind::FollowUp, value)
     }
 
     pub fn configure_source(&self, value: &str) -> Result<(), String> {
         let requested = CaptureSource::parse(value)?;
         self.request(|reply| HotkeyChange::Source(requested, reply))
+    }
+
+    pub fn configure_mouse_trigger(&self, value: &str) -> Result<(), String> {
+        let requested = MouseTriggerMode::parse(value)?;
+        self.request(|reply| HotkeyChange::MouseTrigger(requested, reply))
+    }
+
+    pub fn suspend(&self) -> Result<(), String> {
+        self.armed.store(false, Ordering::SeqCst);
+        self.request(HotkeyChange::Suspend)
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        self.request(HotkeyChange::Resume)
+    }
+
+    pub fn hotkeys_active(&self) -> bool {
+        HOTKEYS_ACTIVE.load(Ordering::SeqCst)
+    }
+
+    pub fn foreground_hook_active(&self) -> bool {
+        FOREGROUND_HOOK_ACTIVE.load(Ordering::SeqCst)
+    }
+
+    pub fn mouse_hook_active(&self) -> bool {
+        MOUSE_HOOK_ACTIVE.load(Ordering::SeqCst)
     }
 
     fn request(&self, build: impl FnOnce(HotkeyReply) -> HotkeyChange) -> Result<(), String> {
@@ -163,55 +149,11 @@ impl CaptureHotkeys {
     }
 }
 
-fn register(hotkey_id: i32, shortcut: Shortcut) -> bool {
-    unsafe {
-        RegisterHotKey(
-            std::ptr::null_mut(),
-            hotkey_id,
-            shortcut.modifiers,
-            shortcut.key,
-        ) != 0
-    }
-}
-
-pub(super) fn update_hotkey_slot(
-    hotkey_id: i32,
-    slot: &mut Option<Shortcut>,
-    other: Option<Shortcut>,
-    requested: Shortcut,
-) -> Result<(), String> {
-    if other == Some(requested) {
-        return Err("Selected text and visual capture shortcuts must use different keys.".into());
-    }
-    if *slot == Some(requested) {
-        return Ok(());
-    }
-    if slot.is_some() {
-        unsafe { UnregisterHotKey(std::ptr::null_mut(), hotkey_id) };
-    }
-    if register(hotkey_id, requested) {
-        *slot = Some(requested);
-        return Ok(());
-    }
-    let restored = slot.filter(|old| register(hotkey_id, *old));
-    *slot = restored;
-    Err("Shortcut unavailable. The previous shortcut was kept when possible.".into())
-}
-
-pub(super) fn capture_intent(
-    source: CaptureSource,
-    hook_available: bool,
-    find_window: impl FnOnce() -> Result<WindowTarget, String>,
-) -> Result<CaptureIntent, String> {
-    match source {
-        CaptureSource::SelectedText => Ok(CaptureIntent::SelectedText),
-        CaptureSource::Region => Ok(CaptureIntent::Region),
-        CaptureSource::Window | CaptureSource::ScrollingWindow if !hook_available => {
-            Err("Window focus tracking is unavailable.".to_string())
+impl Drop for CaptureHotkeys {
+    fn drop(&mut self) {
+        if self.thread_id != 0 {
+            unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) };
         }
-        CaptureSource::Window => find_window().map(CaptureIntent::Window),
-        CaptureSource::ScrollingWindow => find_window().map(CaptureIntent::ScrollingWindow),
-        CaptureSource::FullScreen => Ok(CaptureIntent::FullScreen),
     }
 }
 
@@ -236,18 +178,35 @@ fn dispatch_capture(
     }
 }
 
-fn run_hotkeys(
-    app: tauri::AppHandle,
-    changes: Receiver<HotkeyChange>,
-    ready: SyncSender<u32>,
-    armed: Arc<AtomicBool>,
-) {
-    let mut message: MSG = unsafe { std::mem::zeroed() };
-    unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
-    let _ = ready.send(unsafe { GetCurrentThreadId() });
-    let mut registered: Option<Shortcut> = None;
-    let mut registered_text: Option<Shortcut> = None;
-    let mut source = CaptureSource::Window;
+fn update_mouse_trigger(
+    current_mode: &mut MouseTriggerMode,
+    hook_slot: &mut Option<MouseHookGuard>,
+    requested: MouseTriggerMode,
+) -> Result<(), String> {
+    if requested == MouseTriggerMode::Off {
+        mouse_trigger::set_mode(MouseTriggerMode::Off);
+        *hook_slot = None;
+        *current_mode = MouseTriggerMode::Off;
+        return Ok(());
+    }
+    let previous_mode = *current_mode;
+    mouse_trigger::set_mode(requested);
+    if hook_slot.is_none() {
+        match MouseHookGuard::install() {
+            Ok(guard) => {
+                *hook_slot = Some(guard);
+            }
+            Err(error) => {
+                mouse_trigger::set_mode(previous_mode);
+                return Err(error);
+            }
+        }
+    }
+    *current_mode = requested;
+    Ok(())
+}
+
+fn install_foreground_hook() -> HWINEVENTHOOK {
     let hook = unsafe {
         SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
@@ -259,18 +218,56 @@ fn run_hotkeys(
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         )
     };
-    if hook.is_null() {
-        agent_capture::report_error(
-            &app,
-            "Windows focus tracking is unavailable. Window capture cannot be started.",
-        );
+    if !hook.is_null() {
+        let initial = unsafe { GetForegroundWindow() };
+        if let Some(target) = WindowTarget::pin(initial)
+            && let Ok(mut last) = LAST_EXTERNAL_WINDOW.lock()
+        {
+            *last = Some(target);
+        }
     }
-    let initial = unsafe { GetForegroundWindow() };
-    if let Some(target) = WindowTarget::pin(initial)
-        && let Ok(mut last) = LAST_EXTERNAL_WINDOW.lock()
-    {
-        *last = Some(target);
+    hook
+}
+
+fn clear_last_external_window() {
+    if let Ok(mut last) = LAST_EXTERNAL_WINDOW.lock() {
+        *last = None;
     }
+}
+
+fn run_hotkeys(
+    app: tauri::AppHandle,
+    changes: Receiver<HotkeyChange>,
+    ready: SyncSender<u32>,
+    armed: Arc<AtomicBool>,
+    initially_suspended: bool,
+) {
+    let mut message: MSG = unsafe { std::mem::zeroed() };
+    unsafe { PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+    let thread_id = unsafe { GetCurrentThreadId() };
+    mouse_trigger::set_target_thread_id(thread_id);
+    let _ = ready.send(thread_id);
+    let mut active = HotkeySlotSet::default();
+    let mut saved = HotkeySlotSet::default();
+    let mut source = CaptureSource::Window;
+    let mut mouse_trigger_mode = MouseTriggerMode::Off;
+    let mut saved_mouse_mode = MouseTriggerMode::Off;
+    let mut mouse_hook: Option<MouseHookGuard> = None;
+    let mut suspended = initially_suspended;
+    let mut hook: HWINEVENTHOOK = if suspended {
+        std::ptr::null_mut()
+    } else {
+        let installed = install_foreground_hook();
+        if installed.is_null() {
+            agent_capture::report_error(
+                &app,
+                "Windows focus tracking is unavailable. Window capture cannot be started.",
+            );
+        }
+        installed
+    };
+    FOREGROUND_HOOK_ACTIVE.store(!hook.is_null(), Ordering::SeqCst);
+
     loop {
         if unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } <= 0 {
             break;
@@ -278,72 +275,159 @@ fn run_hotkeys(
         if message.message == WM_HOTKEY_CONFIG {
             while let Ok(change) = changes.try_recv() {
                 match change {
+                    HotkeyChange::Suspend(reply) => {
+                        suspended = true;
+                        armed.store(false, Ordering::SeqCst);
+                        active.suspend_all(ALL_HOTKEY_IDS, &mut saved);
+                        if mouse_trigger_mode != MouseTriggerMode::Off {
+                            saved_mouse_mode = mouse_trigger_mode;
+                        }
+                        let _ = update_mouse_trigger(
+                            &mut mouse_trigger_mode,
+                            &mut mouse_hook,
+                            MouseTriggerMode::Off,
+                        );
+                        if !hook.is_null() {
+                            unsafe { UnhookWinEvent(hook) };
+                            hook = std::ptr::null_mut();
+                        }
+                        clear_last_external_window();
+                        HOTKEYS_ACTIVE.store(false, Ordering::SeqCst);
+                        FOREGROUND_HOOK_ACTIVE.store(false, Ordering::SeqCst);
+                        MOUSE_HOOK_ACTIVE.store(false, Ordering::SeqCst);
+                        let _ = reply.send(Ok(()));
+                    }
+                    HotkeyChange::Resume(reply) => {
+                        suspended = false;
+                        if hook.is_null() {
+                            hook = install_foreground_hook();
+                        }
+                        active.resume_all(ALL_HOTKEY_IDS, &saved);
+                        if saved_mouse_mode != MouseTriggerMode::Off {
+                            let _ = update_mouse_trigger(
+                                &mut mouse_trigger_mode,
+                                &mut mouse_hook,
+                                saved_mouse_mode,
+                            );
+                        }
+                        let any = active.any_active();
+                        armed.store(any, Ordering::SeqCst);
+                        HOTKEYS_ACTIVE.store(any, Ordering::SeqCst);
+                        FOREGROUND_HOOK_ACTIVE.store(!hook.is_null(), Ordering::SeqCst);
+                        MOUSE_HOOK_ACTIVE.store(mouse_hook.is_some(), Ordering::SeqCst);
+                        let _ = reply.send(Ok(()));
+                    }
                     HotkeyChange::Trigger(reply) => {
-                        let result = dispatch_capture(&app, source, !hook.is_null());
+                        let result = if suspended {
+                            Err("Screen capture is disabled during restricted mode.".into())
+                        } else {
+                            dispatch_capture(&app, source, !hook.is_null())
+                        };
                         let _ = reply.send(result);
                     }
                     HotkeyChange::TriggerSource(requested, reply) => {
-                        let result = dispatch_capture(&app, requested, !hook.is_null());
+                        let result = if suspended {
+                            Err("Screen capture is disabled during restricted mode.".into())
+                        } else {
+                            dispatch_capture(&app, requested, !hook.is_null())
+                        };
                         let _ = reply.send(result);
                     }
                     HotkeyChange::Source(requested, reply) => {
                         source = requested;
                         let _ = reply.send(Ok(()));
                     }
-                    HotkeyChange::Shortcut(requested, reply) => {
-                        let result = update_hotkey_slot(
-                            HOTKEY_ID,
-                            &mut registered,
-                            registered_text,
+                    HotkeyChange::MouseTrigger(requested, reply) => {
+                        if suspended {
+                            saved_mouse_mode = requested;
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        let result = update_mouse_trigger(
+                            &mut mouse_trigger_mode,
+                            &mut mouse_hook,
                             requested,
                         );
-                        if result.is_err() && registered.is_none() {
-                            agent_capture::report_error(
-                                &app,
-                                "Capture shortcut is unavailable. Choose another in Agent settings.",
-                            );
+                        if result.is_ok() {
+                            saved_mouse_mode = requested;
                         }
+                        MOUSE_HOOK_ACTIVE.store(mouse_hook.is_some(), Ordering::SeqCst);
                         let _ = reply.send(result);
                     }
-                    HotkeyChange::TextShortcut(requested, reply) => {
-                        let result = update_hotkey_slot(
-                            TEXT_HOTKEY_ID,
-                            &mut registered_text,
-                            registered,
-                            requested,
-                        );
-                        let _ = reply.send(result);
+                    HotkeyChange::Slot(kind, requested, reply) => {
+                        if suspended {
+                            saved.set_saved(kind, Some(requested));
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        let result = active.update_slot(kind, ALL_HOTKEY_IDS, requested);
+                        match &result {
+                            Ok(observed) => saved.set_saved(kind, *observed),
+                            Err(_)
+                                if kind == HotkeySlotKind::Capture && active.capture.is_none() =>
+                            {
+                                agent_capture::report_error(
+                                    &app,
+                                    "Capture shortcut is unavailable. Choose another in Agent settings.",
+                                );
+                            }
+                            Err(_) => {}
+                        }
+                        let any = active.any_active();
+                        armed.store(any, Ordering::SeqCst);
+                        HOTKEYS_ACTIVE.store(any, Ordering::SeqCst);
+                        let _ = reply.send(result.map(|_| ()));
                     }
                 }
             }
         }
-        if message.message == WM_HOTKEY && armed.load(Ordering::SeqCst) {
-            let active_source = if message.wParam == HOTKEY_ID as usize {
-                Some(source)
-            } else if message.wParam == TEXT_HOTKEY_ID as usize {
-                Some(CaptureSource::SelectedText)
-            } else {
-                None
-            };
-            if let Some(active_source) = active_source
-                && let Err(reason) = dispatch_capture(&app, active_source, !hook.is_null())
+        if message.message == WM_MOUSE_TRIGGER_FIRE && !suspended {
+            let handoff_id = message.wParam as u32;
+            let guard = PendingHandoffGuard::new(handoff_id);
+            if mouse_trigger_mode != MouseTriggerMode::Off
+                && let Err(reason) = agent_capture::dispatch_region_image(&app, move || {
+                    capture_region_from_mouse_trigger(guard)
+                })
             {
                 agent_capture::report_error(&app, &reason);
             }
         }
+        if message.message == WM_HOTKEY && !suspended && armed.load(Ordering::SeqCst) {
+            if message.wParam == PREVIEW_HOTKEY_ID as usize {
+                quick_preview::toggle_quick_preview(&app);
+            } else if message.wParam == INSERT_HOTKEY_ID as usize {
+                quick_preview::trigger_quick_insert(&app);
+            } else if message.wParam == FOLLOWUP_HOTKEY_ID as usize {
+                quick_preview::open_quick_followup(&app);
+            } else {
+                let active_source = if message.wParam == HOTKEY_ID as usize {
+                    Some(source)
+                } else if message.wParam == TEXT_HOTKEY_ID as usize {
+                    Some(CaptureSource::SelectedText)
+                } else {
+                    None
+                };
+                if let Some(active_source) = active_source
+                    && let Err(reason) = dispatch_capture(&app, active_source, !hook.is_null())
+                {
+                    agent_capture::report_error(&app, &reason);
+                }
+            }
+        }
     }
-    if registered.is_some() {
-        unsafe { UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID) };
-    }
-    if registered_text.is_some() {
-        unsafe { UnregisterHotKey(std::ptr::null_mut(), TEXT_HOTKEY_ID) };
-    }
+    mouse_trigger::set_mode(MouseTriggerMode::Off);
+    mouse_trigger::set_target_thread_id(0);
+    drop(mouse_hook);
+    active.unregister_all(ALL_HOTKEY_IDS);
     if !hook.is_null() {
         unsafe { UnhookWinEvent(hook) };
     }
+    HOTKEYS_ACTIVE.store(false, Ordering::SeqCst);
+    FOREGROUND_HOOK_ACTIVE.store(false, Ordering::SeqCst);
+    MOUSE_HOOK_ACTIVE.store(false, Ordering::SeqCst);
 }
 
-pub fn start_hotkey(app: tauri::AppHandle) -> CaptureHotkeys {
+pub fn start_hotkey(app: tauri::AppHandle, initially_suspended: bool) -> CaptureHotkeys {
     std::thread::spawn(|| {
         cleanup_startup_captures();
     });
@@ -351,7 +435,7 @@ pub fn start_hotkey(app: tauri::AppHandle) -> CaptureHotkeys {
     let (ready, thread_id) = mpsc::sync_channel(1);
     let armed = Arc::new(AtomicBool::new(false));
     let hotkey_gate = Arc::clone(&armed);
-    std::thread::spawn(move || run_hotkeys(app, receiver, ready, hotkey_gate));
+    std::thread::spawn(move || run_hotkeys(app, receiver, ready, hotkey_gate, initially_suspended));
     CaptureHotkeys {
         changes,
         thread_id: thread_id.recv_timeout(Duration::from_secs(2)).unwrap_or(0),

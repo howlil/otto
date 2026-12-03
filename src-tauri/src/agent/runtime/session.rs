@@ -10,8 +10,11 @@ use tokio::time::timeout;
 
 impl AgentRuntime {
     pub async fn warm_active_provider(&self) {
+        if self.is_restricted() {
+            return;
+        }
         let mut guard = self.control.lock().await;
-        if guard.as_ref().is_some_and(|sender| !sender.is_closed()) {
+        if self.is_restricted() || guard.as_ref().is_some_and(|sender| !sender.is_closed()) {
             return;
         }
         let current = self.snapshot();
@@ -54,8 +57,9 @@ impl AgentRuntime {
             model: target_model,
             thinking_effort: target_effort,
         };
-        let tx = spawn_provider_run(current.provider, self.updates.clone(), initial, false);
+        let (tx, task) = spawn_provider_run(current.provider, self.updates.clone(), initial, false);
         *guard = Some(tx);
+        *self.provider_task.lock().await = Some(task);
     }
 
     pub async fn new_session(&self) -> Result<(), String> {
@@ -63,13 +67,14 @@ impl AgentRuntime {
     }
 
     pub async fn shutdown(&self) {
-        self.cancel_run_readiness();
+        self.restricted.store(true, Ordering::SeqCst);
+        self.cancel_all_readiness_probes();
+        self.abort_rate_limit_probes();
         self.clear_staged_capture();
+        self.clear_turn_contexts();
         self.drop_queued_followup();
-        let mut guard = self.control.lock().await;
-        if let Some(sender) = guard.take() {
-            let _ = close_owned_transport(&sender, Duration::from_secs(2)).await;
-        }
+        self.terminate_provider_transport(Duration::from_secs(2))
+            .await;
     }
 
     pub(crate) async fn new_session_with_timeout(
@@ -109,8 +114,9 @@ impl AgentRuntime {
         **guard = None;
         *self.selected_runtime.lock().unwrap() = ModelSelection::default();
         self.clear_session_guidance();
+        self.clear_turn_contexts();
         if let Ok(mut staged) = self.staged_capture.lock() {
-            *staged = None;
+            staged.clear();
         }
         if let Ok(mut queue) = self.followup_queue.lock() {
             queue.item = None;
@@ -135,6 +141,8 @@ impl AgentRuntime {
             s.thinking_effort = None;
             s.usage = None;
             s.messages.clear();
+            s.turn_attachments.clear();
+            s.continuity = None;
             s.activity.clear();
             s.capture = CaptureSnapshot::default();
             s.queued_followup = None;
@@ -170,14 +178,14 @@ pub(super) fn spawn_provider_run(
     updates: watch::Sender<Snapshot>,
     initial: Control,
     ephemeral: bool,
-) -> mpsc::Sender<Control> {
+) -> (mpsc::Sender<Control>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(4);
     if !ephemeral {
         let events = crate::agent::events::ProviderEvents::new(updates);
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             selected.run(rx, events, initial).await;
         });
-        return tx;
+        return (tx, handle);
     }
     let run_id = match &initial {
         Control::Ask { run_id, .. } => *run_id,
@@ -186,7 +194,7 @@ pub(super) fn spawn_provider_run(
     let watcher = updates.subscribe();
     let events = crate::agent::events::ProviderEvents::new_ephemeral(updates);
     let close_tx = tx.clone();
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let (done_tx, done_rx) = oneshot::channel::<()>();
         let waiter = async {
             tokio::select! {
@@ -204,7 +212,7 @@ pub(super) fn spawn_provider_run(
             waiter
         );
     });
-    tx
+    (tx, handle)
 }
 
 pub(super) async fn close_owned_transport(

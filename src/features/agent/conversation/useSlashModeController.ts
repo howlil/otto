@@ -18,6 +18,18 @@ import {
 const PROMPT_LINE_HEIGHT = 19;
 const PROMPT_MAX_HEIGHT = 105;
 
+type SlashControllerOptions = {
+  draft: string;
+  busy?: boolean;
+  canSend: boolean;
+  canQueue?: boolean;
+  setDraft: (draft: string) => void;
+  onModeChange?: (mode: LearningMode) => void;
+  send: () => Promise<void>;
+  queueFollowup?: () => Promise<void>;
+  onEditLastPrompt?: () => void;
+};
+
 function useAutoResizePrompt(promptRef: { current: HTMLTextAreaElement | null }, draft: string) {
   const [expanded, setExpanded] = useState(false);
 
@@ -25,37 +37,63 @@ function useAutoResizePrompt(promptRef: { current: HTMLTextAreaElement | null },
     const area = promptRef.current;
     if (!area) return;
     area.style.height = "0px";
-    const contentHeight = Math.min(
-      PROMPT_MAX_HEIGHT,
-      Math.max(PROMPT_LINE_HEIGHT, area.scrollHeight),
-    );
-    area.style.height = `${contentHeight}px`;
+    const height = Math.min(PROMPT_MAX_HEIGHT, Math.max(PROMPT_LINE_HEIGHT, area.scrollHeight));
+    area.style.height = `${height}px`;
     area.style.overflowY = area.scrollHeight > PROMPT_MAX_HEIGHT ? "auto" : "hidden";
-    setExpanded(draft.length > 0 && contentHeight > PROMPT_LINE_HEIGHT);
+    setExpanded(draft.length > 0 && height > PROMPT_LINE_HEIGHT);
   }, [draft, promptRef]);
 
   return expanded;
 }
 
-export function useSlashModeController({
-  draft,
-  busy,
-  canSend,
-  canQueue = false,
-  setDraft,
-  onModeChange,
-  send,
-  queueFollowup,
-}: {
-  draft: string;
-  busy: boolean;
-  canSend: boolean;
-  canQueue?: boolean;
-  setDraft: (draft: string) => void;
-  onModeChange?: (mode: LearningMode) => void;
-  send: () => Promise<void>;
-  queueFollowup?: () => Promise<void>;
-}) {
+function handleSlashNavigation(
+  event: KeyboardEvent<HTMLTextAreaElement>,
+  activeMode: LearningMode,
+  onStep: (delta: number) => void,
+  onDismiss: () => void,
+  onPick: (mode: LearningMode) => void,
+): boolean {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    onStep(event.key === "ArrowDown" ? 1 : -1);
+    return true;
+  }
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    onDismiss();
+    return true;
+  }
+  if (
+    (event.key === "Enter" || event.key === "Tab") &&
+    !event.shiftKey &&
+    !event.nativeEvent.isComposing
+  ) {
+    event.preventDefault();
+    onPick(activeMode);
+    return true;
+  }
+  return false;
+}
+
+function isPlainArrowUp(event: KeyboardEvent<HTMLTextAreaElement>): boolean {
+  return (
+    event.key === "ArrowUp" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+  );
+}
+
+export function useSlashModeController(options: SlashControllerOptions) {
+  const {
+    draft,
+    busy = false,
+    canSend,
+    canQueue = false,
+    setDraft,
+    onModeChange,
+    send,
+    queueFollowup,
+    onEditLastPrompt,
+  } = options;
   const promptRef = useRef<HTMLTextAreaElement>(null);
   const expanded = useAutoResizePrompt(promptRef, draft);
   const [slashIndex, setSlashIndex] = useState(0);
@@ -89,37 +127,26 @@ export function useSlashModeController({
     if (canSend) void send();
   }, [busy, canQueue, canSend, draft, onModeChange, pickMode, queueFollowup, send]);
 
-  const handleSlashKey = (event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      setSlashIndex((current) => (current + 1) % slashOptions.length);
-      return true;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setSlashIndex((current) => (current - 1 + slashOptions.length) % slashOptions.length);
-      return true;
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      event.stopPropagation();
-      setDismissedFor(draft);
-      return true;
-    }
-    if (
-      (event.key === "Enter" || event.key === "Tab") &&
-      !event.shiftKey &&
-      !event.nativeEvent.isComposing
-    ) {
-      event.preventDefault();
-      pickMode(slashOptions[activeIndex].id);
-      return true;
-    }
-    return false;
-  };
-
   const onPromptKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (slashOpen && handleSlashKey(event)) return;
+    const step = (delta: number) =>
+      setSlashIndex((current) => (current + delta + slashOptions.length) % slashOptions.length);
+    if (
+      slashOpen &&
+      handleSlashNavigation(
+        event,
+        slashOptions[activeIndex].id,
+        step,
+        () => setDismissedFor(draft),
+        pickMode,
+      )
+    ) {
+      return;
+    }
+    if (!busy && isPlainArrowUp(event) && draft.trim().length === 0 && onEditLastPrompt) {
+      event.preventDefault();
+      onEditLastPrompt();
+      return;
+    }
     if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault();
       trySubmit();
@@ -143,27 +170,21 @@ export function useComposerImageInput(
   onStageImage: ((file: File) => void) | undefined,
   disabled: boolean,
 ) {
-  const onPaste = (event: ClipboardEvent) => {
+  const stage = (event: ClipboardEvent | DragEvent, data: DataTransfer | null) => {
     if (!onStageImage || disabled) return;
-    const file = extractClipboardImage(event.clipboardData);
+    const file = extractClipboardImage(data);
     if (!file) return;
     event.preventDefault();
     onStageImage(file);
   };
-
   const onDragOver = (event: DragEvent) => {
     if (onStageImage && !disabled && event.dataTransfer?.types.includes("Files")) {
       event.preventDefault();
     }
   };
-
-  const onDrop = (event: DragEvent) => {
-    if (!onStageImage || disabled) return;
-    const file = extractClipboardImage(event.dataTransfer);
-    if (!file) return;
-    event.preventDefault();
-    onStageImage(file);
+  return {
+    onPaste: (event: ClipboardEvent) => stage(event, event.clipboardData),
+    onDragOver,
+    onDrop: (event: DragEvent) => stage(event, event.dataTransfer),
   };
-
-  return { onPaste, onDragOver, onDrop };
 }

@@ -1,9 +1,17 @@
 import { afterEach, describe, expect, mock, test } from "bun:test";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
-import type { CaptureSource } from "../../src/platform/tauri";
+import type { CaptureMouseTrigger, CaptureSource } from "../../src/platform/tauri";
 
 const configuredSources: CaptureSource[] = [];
+const configuredMouseTriggers: CaptureMouseTrigger[] = [];
+const configuredQuickPreviews: boolean[] = [];
+const configuredQuickPreviewFollowCursors: boolean[] = [];
+const configuredQuickPreviewShortcuts: string[] = [];
+const configuredInsertShortcuts: string[] = [];
+const configuredFollowupShortcuts: string[] = [];
+let mouseTriggerFailure: string | null = null;
+let shortcutFailure: string | null = null;
 
 mock.module("../../src/platform/tauri/runtime", () => ({ nativeAvailable: true }));
 mock.module("../../src/platform/tauri/capture", () => ({
@@ -14,9 +22,45 @@ mock.module("../../src/platform/tauri/capture", () => ({
   insertAgentText: async () => {},
   getCaptureTargetTitle: async () => "Browser Window",
 }));
+mock.module("../../src/platform/tauri/capture-staged", () => ({
+  configureTextCaptureShortcut: async () => {},
+  configureQuickPreview: async (enabled: boolean) => {
+    configuredQuickPreviews.push(enabled);
+  },
+  configureQuickPreviewFollowCursor: async (enabled: boolean) => {
+    configuredQuickPreviewFollowCursors.push(enabled);
+  },
+  configureQuickPreviewShortcut: async (shortcut: string) => {
+    if (shortcutFailure) throw new Error(shortcutFailure);
+    configuredQuickPreviewShortcuts.push(shortcut);
+  },
+  configureInsertShortcut: async (shortcut: string) => {
+    if (shortcutFailure) throw new Error(shortcutFailure);
+    configuredInsertShortcuts.push(shortcut);
+  },
+  configureFollowupShortcut: async (shortcut: string) => {
+    if (shortcutFailure) throw new Error(shortcutFailure);
+    configuredFollowupShortcuts.push(shortcut);
+  },
+  setNotchExpandedForPreview: async () => {},
+  configureCaptureAutoSend: async () => {},
+  configureCaptureMouseTrigger: async (trigger: CaptureMouseTrigger) => {
+    if (mouseTriggerFailure) throw new Error(mouseTriggerFailure);
+    configuredMouseTriggers.push(trigger);
+  },
+  stageAgentImage: async () => ({}),
+  clearStagedCapture: async () => {},
+  captureAgentSourceNow: async () => {},
+}));
 
 const { CaptureSettings } = await import("../../src/features/agent/capture/CaptureSettings");
+const { useCaptureMouseTrigger } = await import(
+  "../../src/features/agent/capture/useCaptureMouseTrigger"
+);
 const { useCaptureSource } = await import("../../src/features/agent/capture/useCaptureSource");
+const { useQuickAnswerSettings } = await import(
+  "../../src/features/agent/capture/useQuickAnswerSettings"
+);
 
 function AgentCaptureSettings({
   capture,
@@ -36,13 +80,28 @@ function AgentCaptureSettings({
 }
 
 function CaptureSourceHarness() {
-  const [, setMessage] = useState("");
+  const [captureMessage, setMessage] = useState("");
+  const [savingCapture, setSavingCapture] = useState(false);
   const { source, selectSource, sourceReady, sourcePending } = useCaptureSource(setMessage);
+  const { mouseTrigger, selectMouseTrigger, mouseTriggerPending } =
+    useCaptureMouseTrigger(setMessage);
+  const quickAnswer = useQuickAnswerSettings({
+    notchExpanded: false,
+    sourceReady,
+    sourcePending,
+    savingCapture,
+    setSavingCapture,
+    setCaptureMessage: setMessage,
+  });
   return (
     <AgentCaptureSettings
       capture={{
         source,
         selectSource,
+        mouseTrigger,
+        selectMouseTrigger,
+        mouseTriggerPending,
+        ...quickAnswer,
         targetTitle: "Browser Window",
         targetWarning: null,
         targetPending: false,
@@ -51,8 +110,8 @@ function CaptureSourceHarness() {
         sourcePending,
         shortcut: "Ctrl+Shift+O",
         setShortcut: () => {},
-        captureMessage: "",
-        savingCapture: false,
+        captureMessage,
+        savingCapture,
         available: true,
         saveShortcut: async () => {},
       }}
@@ -64,6 +123,14 @@ function CaptureSourceHarness() {
 afterEach(() => {
   cleanup();
   configuredSources.length = 0;
+  configuredMouseTriggers.length = 0;
+  configuredQuickPreviews.length = 0;
+  configuredQuickPreviewFollowCursors.length = 0;
+  configuredQuickPreviewShortcuts.length = 0;
+  configuredInsertShortcuts.length = 0;
+  configuredFollowupShortcuts.length = 0;
+  mouseTriggerFailure = null;
+  shortcutFailure = null;
   localStorage.clear();
 });
 
@@ -305,5 +372,262 @@ describe("Agent capture source settings", () => {
     expect(instantButton.getAttribute("aria-pressed")).toBe("false");
     fireEvent.click(instantButton);
     expect(toggled).toEqual([true]);
+  });
+
+  test("restores, persists, and preserves prior confirmed mouse trigger on error", async () => {
+    localStorage.setItem("otto.capture.mouseTrigger", "middleClick");
+    render(<CaptureSourceHarness />);
+
+    await waitFor(() => {
+      expect(configuredMouseTriggers).toEqual(["middleClick"]);
+    });
+    expect(screen.getByRole("button", { name: /^Middle-click/ }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^Side button/ }));
+    await waitFor(() => {
+      expect(configuredMouseTriggers).toEqual(["middleClick", "sideButton"]);
+    });
+    expect(localStorage.getItem("otto.capture.mouseTrigger")).toBe("sideButton");
+    expect(screen.getByRole("button", { name: /^Side button/ }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+
+    mouseTriggerFailure = "Windows rejected the mouse capture trigger hook.";
+    fireEvent.click(screen.getByRole("button", { name: /^Triple left-click/ }));
+    await waitFor(() => {
+      expect(screen.getByText(/Mouse trigger not confirmed:/)).toBeTruthy();
+    });
+    expect(localStorage.getItem("otto.capture.mouseTrigger")).toBe("sideButton");
+    expect(screen.getByRole("button", { name: /^Side button/ }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+  });
+
+  test("gates active mouse trigger modes on image-capable providers while keeping Off enabled", () => {
+    render(
+      <AgentCaptureSettings
+        imageTransport={false}
+        capture={{
+          source: "selectedText",
+          selectSource: async () => {},
+          mouseTrigger: "off",
+          selectMouseTrigger: async () => {},
+          targetTitle: null,
+          targetWarning: null,
+          targetPending: false,
+          refreshTarget: async () => {},
+          sourceReady: true,
+          sourcePending: false,
+          shortcut: "Ctrl+Shift+O",
+          setShortcut: () => {},
+          captureMessage: "",
+          savingCapture: false,
+          available: true,
+          saveShortcut: async () => {},
+        }}
+        focusCaptureShortcut={false}
+      />,
+    );
+
+    const offButton = screen.getByRole("button", { name: /^Off/ });
+    const tripleButton = screen.getByRole("button", { name: /^Triple left-click/ });
+    const middleButton = screen.getByRole("button", { name: /^Middle-click/ });
+    const sideButton = screen.getByRole("button", { name: /^Side button/ });
+    expect(offButton.hasAttribute("disabled")).toBe(false);
+    expect(offButton.getAttribute("aria-pressed")).toBe("true");
+    expect(tripleButton.hasAttribute("disabled")).toBe(true);
+    expect(middleButton.hasAttribute("disabled")).toBe(true);
+    expect(sideButton.hasAttribute("disabled")).toBe(true);
+    expect(tripleButton.getAttribute("title")).toContain("Needs a provider that accepts images");
+  });
+
+  test("defaults quick answer preview off, persists toggle, and wires preview and insert shortcuts", async () => {
+    render(<CaptureSourceHarness />);
+
+    await waitFor(() => {
+      expect(configuredQuickPreviews).toEqual([false]);
+      expect(configuredQuickPreviewShortcuts).toEqual(["Ctrl+Alt+P"]);
+      expect(configuredInsertShortcuts).toEqual(["Ctrl+Alt+I"]);
+      expect(configuredFollowupShortcuts).toEqual(["Ctrl+Alt+F"]);
+    });
+
+    const toggle = screen.getByRole("checkbox", {
+      name: /Quick answer preview/,
+    }) as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    expect(screen.getByText("Quick preview shortcut")).toBeTruthy();
+    expect(screen.getByText("Insert answer shortcut")).toBeTruthy();
+    expect(screen.getByText("Quick follow-up shortcut")).toBeTruthy();
+
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(configuredQuickPreviews).toEqual([false, true]);
+    });
+    expect(localStorage.getItem("otto.capture.quickPreview")).toBe("true");
+    expect(toggle.checked).toBe(true);
+  });
+
+  test("renders quick follow-up shortcut default and persists recorded shortcut", async () => {
+    render(<CaptureSourceHarness />);
+
+    await waitFor(() => {
+      expect(configuredFollowupShortcuts).toEqual(["Ctrl+Alt+F"]);
+    });
+
+    const recorder = document.getElementById("otto-followup-shortcut") as HTMLButtonElement;
+    expect(recorder).toBeTruthy();
+    expect(recorder.textContent).toBe("CtrlAltF");
+
+    fireEvent.click(recorder);
+    fireEvent.keyDown(recorder, { code: "KeyK", ctrlKey: true, altKey: true });
+
+    await waitFor(() => {
+      expect(configuredFollowupShortcuts).toEqual(["Ctrl+Alt+F", "Ctrl+Alt+K"]);
+    });
+    expect(localStorage.getItem("otto.capture.followupShortcut")).toBe("Ctrl+Alt+K");
+    expect(recorder.textContent).toBe("CtrlAltK");
+  });
+
+  test("gates Follow cursor on Quick answer preview and invokes setQuickPreviewFollowCursor", async () => {
+    const followUpdates: boolean[] = [];
+    const { rerender, unmount } = render(
+      <AgentCaptureSettings
+        capture={{
+          source: "region",
+          selectSource: async () => {},
+          targetTitle: null,
+          targetWarning: null,
+          targetPending: false,
+          refreshTarget: async () => {},
+          sourceReady: true,
+          sourcePending: false,
+          shortcut: "Ctrl+Shift+O",
+          setShortcut: () => {},
+          quickPreview: false,
+          quickPreviewFollowCursor: false,
+          setQuickPreviewFollowCursor: async (next: boolean) => {
+            followUpdates.push(next);
+          },
+          captureMessage: "",
+          savingCapture: false,
+          available: true,
+          saveShortcut: async () => {},
+        }}
+        focusCaptureShortcut={false}
+      />,
+    );
+
+    const followToggle = screen.getByRole("checkbox", {
+      name: /Follow cursor/,
+    }) as HTMLInputElement;
+    expect(followToggle.disabled).toBe(true);
+    expect(followToggle.checked).toBe(false);
+
+    rerender(
+      <AgentCaptureSettings
+        capture={{
+          source: "region",
+          selectSource: async () => {},
+          targetTitle: null,
+          targetWarning: null,
+          targetPending: false,
+          refreshTarget: async () => {},
+          sourceReady: true,
+          sourcePending: false,
+          shortcut: "Ctrl+Shift+O",
+          setShortcut: () => {},
+          quickPreview: true,
+          quickPreviewFollowCursor: false,
+          setQuickPreviewFollowCursor: async (next: boolean) => {
+            followUpdates.push(next);
+          },
+          captureMessage: "",
+          savingCapture: false,
+          available: true,
+          saveShortcut: async () => {},
+        }}
+        focusCaptureShortcut={false}
+      />,
+    );
+
+    expect(followToggle.disabled).toBe(false);
+    fireEvent.click(followToggle);
+    expect(followUpdates).toEqual([true]);
+    unmount();
+
+    render(<CaptureSourceHarness />);
+    await waitFor(() => {
+      expect(configuredQuickPreviewFollowCursors).toEqual([false]);
+    });
+    const previewToggle = screen.getByRole("checkbox", {
+      name: /Quick answer preview/,
+    }) as HTMLInputElement;
+    const harnessFollowToggle = screen.getByRole("checkbox", {
+      name: /Follow cursor/,
+    }) as HTMLInputElement;
+    expect(harnessFollowToggle.disabled).toBe(true);
+    fireEvent.click(previewToggle);
+    await waitFor(() => {
+      expect(harnessFollowToggle.disabled).toBe(false);
+    });
+    fireEvent.click(harnessFollowToggle);
+    await waitFor(() => {
+      expect(configuredQuickPreviewFollowCursors).toEqual([false, true]);
+    });
+    expect(localStorage.getItem("otto.capture.quickPreviewFollowCursor")).toBe("true");
+    expect(harnessFollowToggle.checked).toBe(true);
+  });
+
+  test("renders quick preview study shortcuts collapsed and expands on click", () => {
+    render(
+      <AgentCaptureSettings
+        capture={{
+          source: "region",
+          selectSource: async () => {},
+          targetTitle: null,
+          targetWarning: null,
+          targetPending: false,
+          refreshTarget: async () => {},
+          sourceReady: true,
+          sourcePending: false,
+          shortcut: "Ctrl+Shift+O",
+          setShortcut: () => {},
+          captureMessage: "",
+          savingCapture: false,
+          available: true,
+          saveShortcut: async () => {},
+        }}
+        focusCaptureShortcut={false}
+      />,
+    );
+
+    const toggle = screen.getByRole("button", { name: /Quick preview study shortcuts/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Ctrl+Shift+←→")).toBeNull();
+    expect(screen.queryByText("Ctrl+Shift+F")).toBeNull();
+    expect(screen.queryByText(/Explain simpler/)).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("Ctrl+Shift+↑↓")).toBeTruthy();
+    expect(screen.getByText("Scroll answer")).toBeTruthy();
+    expect(screen.getByText("Ctrl+Shift+←→")).toBeTruthy();
+    expect(screen.getByText("Browse turns in chain")).toBeTruthy();
+    expect(screen.getByText("Ctrl+Shift+F")).toBeTruthy();
+    expect(screen.getByText("Type follow-up in same session")).toBeTruthy();
+    expect(screen.getByText("Ctrl+Shift+E")).toBeTruthy();
+    expect(screen.getByText("Explain simpler (follow-up)")).toBeTruthy();
+    expect(screen.getByText("Ctrl+Shift+R")).toBeTruthy();
+    expect(screen.getByText("Retry last answer")).toBeTruthy();
+    expect(screen.getByText("Ctrl+Shift+C")).toBeTruthy();
+    expect(screen.getByText("Copy viewed turn")).toBeTruthy();
+    expect(screen.getByText("Ctrl+Shift+N")).toBeTruthy();
+    expect(screen.getByText("Start new topic")).toBeTruthy();
+
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Ctrl+Shift+←→")).toBeNull();
   });
 });

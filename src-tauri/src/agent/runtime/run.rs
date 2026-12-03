@@ -1,11 +1,9 @@
 use super::cache::CacheHit;
-use super::prompt::{
-    AssistantGuidance, compose_guidance_prompt, contextual_prompt, selected_text_prompt,
-    validate_prompt,
-};
+use super::prompt::{AssistantGuidance, validate_prompt};
 use super::selection::SessionReuse;
 use super::selection::validate_runtime_options;
 use super::session::close_owned_transport;
+use super::turn_context::{build_provider_turn_prompt, commit_turn_context, resolve_turn_inputs};
 use crate::agent::error::AgentError;
 use crate::agent::*;
 use std::{sync::atomic::Ordering, time::Duration};
@@ -17,6 +15,8 @@ pub(super) struct TurnRequest {
     pub selection: ModelSelection,
     pub capture: Option<CapturedImage>,
     pub selected_text: Option<String>,
+    pub extra_context: Option<String>,
+    pub attachments: Vec<MessageAttachmentSummary>,
     pub guidance: AssistantGuidance,
     pub truncate_messages_to: Option<usize>,
     pub consume_staged: bool,
@@ -28,6 +28,7 @@ struct StartingTurn<'a> {
     cwd: &'a std::path::Path,
     capture_origin: bool,
     provider_has_context: bool,
+    continuity: Option<ContextContinuity>,
     model: Option<String>,
     thinking_effort: Option<String>,
     rate_limits: Vec<ProviderRateLimit>,
@@ -52,6 +53,7 @@ impl AgentRuntime {
             if !start.provider_has_context {
                 s.thread_id = None;
             }
+            s.continuity = start.continuity;
             s.model = start.model;
             s.thinking_effort = start.thinking_effort;
             s.usage = None;
@@ -82,8 +84,10 @@ impl AgentRuntime {
                 state.status = RunPhase::Failed;
                 state.error = Some(message.clone());
                 let staged = state.capture.staged.take();
+                let staged_items = std::mem::take(&mut state.capture.staged_items);
                 state.capture = CaptureSnapshot {
                     staged,
+                    staged_items,
                     ..CaptureSnapshot::default()
                 };
             }
@@ -95,6 +99,7 @@ impl AgentRuntime {
         &self,
         request: TurnRequest,
     ) -> Result<AcceptedRun, String> {
+        self.ensure_not_restricted()?;
         let TurnRequest {
             text,
             cwd,
@@ -102,6 +107,8 @@ impl AgentRuntime {
             selection,
             capture,
             selected_text,
+            extra_context,
+            attachments,
             guidance,
             truncate_messages_to,
             consume_staged,
@@ -112,14 +119,19 @@ impl AgentRuntime {
         } = selection;
         let text = validate_prompt(&text)?;
         let selected = ProviderId::parse(&provider).ok_or("Selected provider is unavailable.")?;
-        let staged_meta = (consume_staged && capture.is_none() && selected_text.is_none())
-            .then(|| self.peek_staged_capture_meta())
-            .flatten();
-        let has_image = capture.is_some() || staged_meta.is_some_and(|(_, is_image)| is_image);
-        let staged_selected_text = staged_meta
-            .filter(|(_, is_image)| !*is_image)
-            .and_then(|(id, _)| self.peek_staged_selected_text(id));
-        let effective_selected_text = selected_text.or(staged_selected_text);
+        let inputs = resolve_turn_inputs(
+            self,
+            &capture,
+            selected_text,
+            extra_context,
+            attachments,
+            consume_staged,
+        );
+        let should_consume_staged = inputs.consume_staged;
+        let has_image = inputs.has_image;
+        let effective_selected_text = inputs.effective_selected_text;
+        let effective_extra_context = inputs.effective_extra_context;
+        let attachments = inputs.attachments;
         selected.validate(has_image)?;
         let capture_origin = has_image || effective_selected_text.is_some();
         let cwd = std::fs::canonicalize(resolve_workspace_path(&cwd))
@@ -194,16 +206,17 @@ impl AgentRuntime {
         let prior_messages = truncate_messages_to
             .map(|index| &current.messages[..index])
             .unwrap_or(&current.messages);
-        let provider_text = if provider_has_context || effective_selected_text.is_some() {
-            text.clone()
-        } else {
-            contextual_prompt(prior_messages, &text)
-        };
-        let provider_text = effective_selected_text
-            .as_deref()
-            .map(|selected| selected_text_prompt(&provider_text, selected))
-            .unwrap_or(provider_text);
-        let provider_text = compose_guidance_prompt(&provider_text, &guidance, include_guidance);
+        let ram_selected_texts = self.session_selected_texts();
+        let (provider_text, continuity) = build_provider_turn_prompt(
+            &text,
+            prior_messages,
+            &ram_selected_texts,
+            effective_selected_text.as_deref(),
+            effective_extra_context.as_deref(),
+            provider_has_context,
+            &guidance,
+            include_guidance,
+        );
         let cached_fast_readiness = if reusable_followup {
             None
         } else {
@@ -235,6 +248,7 @@ impl AgentRuntime {
                 cwd: &cwd,
                 capture_origin,
                 provider_has_context,
+                continuity: continuity.clone(),
                 model: model.clone(),
                 thinking_effort: thinking_effort.clone(),
                 rate_limits: readiness.rate_limits,
@@ -253,6 +267,7 @@ impl AgentRuntime {
                 cwd: &cwd,
                 capture_origin,
                 provider_has_context,
+                continuity: continuity.clone(),
                 model: model.clone(),
                 thinking_effort: thinking_effort.clone(),
                 rate_limits: Vec::new(),
@@ -358,6 +373,7 @@ impl AgentRuntime {
                 s.error = None;
                 s.model = model.clone();
                 s.thinking_effort = thinking_effort.clone();
+                s.continuity = continuity.clone();
                 s.usage = None;
                 if reserved_run_id.is_none() {
                     s.turn_timing = Some(TurnTiming {
@@ -368,8 +384,17 @@ impl AgentRuntime {
                     });
                 }
             });
-            self.stage_prompt_and_persist_async(run_id, &text, truncate_messages_to);
-            let capture = self.consume_turn_capture(capture, staged_meta);
+            let capture = commit_turn_context(
+                self,
+                run_id,
+                &text,
+                truncate_messages_to,
+                capture,
+                should_consume_staged,
+                effective_selected_text,
+                effective_extra_context,
+                attachments,
+            );
             permit.send(Control::Ask {
                 text: provider_text,
                 display_text: text,
@@ -383,8 +408,17 @@ impl AgentRuntime {
             return Ok(AcceptedRun { run_id });
         }
         let run_id = reserved_run_id.ok_or("Agent run reservation is missing.")?;
-        self.stage_prompt_and_persist_async(run_id, &text, truncate_messages_to);
-        let capture = self.consume_turn_capture(capture, staged_meta);
+        let capture = commit_turn_context(
+            self,
+            run_id,
+            &text,
+            truncate_messages_to,
+            capture,
+            should_consume_staged,
+            effective_selected_text,
+            effective_extra_context,
+            attachments,
+        );
         let initial = Control::Ask {
             text: provider_text,
             display_text: text,
@@ -394,53 +428,12 @@ impl AgentRuntime {
             thinking_effort,
             capture,
         };
-        let tx =
+        let (tx, task) =
             super::session::spawn_provider_run(selected, self.updates.clone(), initial, ephemeral);
         *guard = Some(tx);
+        *self.provider_task.lock().await = Some(task);
         self.record_session_guidance(&guidance, ephemeral);
         Ok(AcceptedRun { run_id })
-    }
-
-    pub async fn stop(&self) -> Result<(), String> {
-        let guard = self.control.lock().await;
-        let status = self.snapshot().status;
-        if status == RunPhase::Stopping {
-            return Ok(());
-        }
-        if !matches!(status, RunPhase::Starting | RunPhase::Streaming) {
-            return Err("No active agent turn.".into());
-        }
-        self.drop_queued_followup();
-        if status == RunPhase::Starting && self.cancel_run_readiness() {
-            let run_id = self.snapshot().run_id;
-            let clear_failed = self
-                .recovery
-                .as_ref()
-                .is_some_and(|marker| marker.clear_if(run_id).is_err());
-            mutate(&self.updates, |state| {
-                if state.run_id == run_id && state.status == RunPhase::Starting {
-                    state.status = RunPhase::Stopped;
-                    state.capture = CaptureSnapshot::default();
-                    if clear_failed {
-                        state.error = Some(MARKER_CLEAR_NOTICE.into());
-                    }
-                }
-            });
-            return Ok(());
-        }
-        let sender = guard.as_ref().ok_or("No active agent process.")?;
-        let permit = sender
-            .try_reserve()
-            .map_err(|_| "Agent is busy; retry Stop.".to_string())?;
-
-        mutate(&self.updates, |s| {
-            if matches!(s.status, RunPhase::Starting | RunPhase::Streaming) {
-                s.status = RunPhase::Stopping;
-                s.pending_permission = None;
-            }
-        });
-        permit.send(Control::Stop);
-        Ok(())
     }
 }
 

@@ -22,7 +22,7 @@ function attachedDisabledTitle(
   placement: PlacementStatus,
   compactStyle: CompactStyle,
 ): string | undefined {
-  if (placement.ottoOsDetected) return "Otto OS owns the top edge, so Otto stays floating.";
+  if (placement.ottoOsDetected) return "Otto OS owns the top edge while running.";
   if (compactStyle === "circle") {
     return "Circle mode floats automatically. Switch to Capsule to use Attached.";
   }
@@ -30,20 +30,44 @@ function attachedDisabledTitle(
   return undefined;
 }
 
-function PositionNotices({
+function PlacementInlineNote({
   placement,
   compactStyle,
+  onUseCapsule,
 }: {
   placement: PlacementStatus;
   compactStyle: CompactStyle;
+  onUseCapsule: () => void;
 }) {
+  if (placement.ottoOsDetected) {
+    return (
+      <Text as="p" variant="meta" className="mt-2 text-otto-text-tertiary">
+        Otto OS owns the top edge while running.
+      </Text>
+    );
+  }
+  if (!placement.ottoOs && compactStyle === "circle") {
+    const text =
+      placement.requested === "attached"
+        ? "Circle mode floats automatically. Switch back to Capsule to restore Attached."
+        : "Circle mode floats automatically.";
+    return (
+      <div className="mt-2 flex items-center justify-between gap-2 rounded-otto-control border border-otto-line-soft bg-otto-ink-deep/60 px-2.5 py-1.5">
+        <Text as="p" variant="meta" className="text-otto-text-tertiary">
+          {text}
+        </Text>
+        <Button variant="quiet" size="xs" onClick={onUseCapsule}>
+          Use Capsule
+        </Button>
+      </div>
+    );
+  }
+  return null;
+}
+
+function PositionNotices({ placement }: { placement: PlacementStatus }) {
   return (
     <>
-      {!placement.ottoOs && compactStyle === "circle" && placement.requested === "attached" && (
-        <StatusMessage tone="info" className="text-otto-label-muted">
-          Circle mode floats automatically. Switch back to Capsule to restore Attached.
-        </StatusMessage>
-      )}
       {!placement.supported && (
         <StatusMessage tone="warn" className="text-otto-label-muted">
           Attached needs the native Windows hit region and is unavailable in this session.
@@ -75,7 +99,7 @@ export function PositionSettings({
   const floating = placement.requested === "floating" || circleSelected || placement.ottoOsDetected;
   const attachedBlocked = !placement.supported || circleSelected || placement.ottoOsDetected;
   return (
-    <div className="space-y-4">
+    <div className="space-y-3.5">
       {placement.ottoOsDetected && (
         <Toggle
           icon={placement.dockWithOttoOs ? "link" : "unlink"}
@@ -88,7 +112,7 @@ export function PositionSettings({
       <SettingRow
         icon={circleSelected ? "circleCompact" : "capsuleCompact"}
         title="Compact style"
-        help={placement.ottoOs ? "Managed by Otto OS" : undefined}
+        help={placement.ottoOs ? "Managed by Otto OS" : "Pill bar or floating mascot icon"}
       >
         <ChoiceGroup<CompactStyle>
           value={circleSelected ? "circle" : "capsule"}
@@ -122,6 +146,11 @@ export function PositionSettings({
             onSelect={() => placement.change("attached")}
           />
         </ActiveIndicatorGroup>
+        <PlacementInlineNote
+          placement={placement}
+          compactStyle={prefs.compactStyle}
+          onUseCapsule={() => change({ compactStyle: "capsule" })}
+        />
       </SettingBlock>
       {floating && !placement.ottoOs && prefs.position === null && (
         <Range
@@ -146,7 +175,7 @@ export function PositionSettings({
           </Button>
         </SettingRow>
       )}
-      <PositionNotices placement={placement} compactStyle={prefs.compactStyle} />
+      <PositionNotices placement={placement} />
     </div>
   );
 }

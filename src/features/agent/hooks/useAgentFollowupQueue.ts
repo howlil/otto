@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import {
   clearQueuedAgentFollowup,
   queueAgentFollowup,
@@ -37,23 +44,11 @@ function messageRunId(id: string): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-export function useAgentFollowupQueue(params: FollowupQueueParams) {
-  const {
-    snapshot,
-    draft,
-    provider,
-    readiness,
-    model,
-    thinkingEffort,
-    mode,
-    profile,
-    setMode,
-    setDraft,
-    clearError,
-    setRequestError,
-  } = params;
-  const pendingQueued = useRef<QueuedDraftTracker | null>(null);
-
+function useRestoreDroppedFollowup(
+  snapshot: AgentSnapshot,
+  pendingQueued: RefObject<QueuedDraftTracker | null>,
+  setDraft: Dispatch<SetStateAction<string>>,
+) {
   useEffect(() => {
     const queued = pendingQueued.current;
     if (!queued) return;
@@ -74,7 +69,26 @@ export function useAgentFollowupQueue(params: FollowupQueueParams) {
       pendingQueued.current = null;
       setDraft((current) => (current.trim().length === 0 ? queued.text : current));
     }
-  }, [setDraft, snapshot.messages, snapshot.queuedFollowup, snapshot.status]);
+  }, [pendingQueued, setDraft, snapshot.messages, snapshot.queuedFollowup, snapshot.status]);
+}
+
+export function useAgentFollowupQueue(params: FollowupQueueParams) {
+  const {
+    snapshot,
+    draft,
+    provider,
+    readiness,
+    model,
+    thinkingEffort,
+    mode,
+    profile,
+    setMode,
+    setDraft,
+    clearError,
+    setRequestError,
+  } = params;
+  const pendingQueued = useRef<QueuedDraftTracker | null>(null);
+  useRestoreDroppedFollowup(snapshot, pendingQueued, setDraft);
 
   const queueFollowup = useCallback(async () => {
     if (snapshot.status !== "starting" && snapshot.status !== "streaming") return;
@@ -124,5 +138,29 @@ export function useAgentFollowupQueue(params: FollowupQueueParams) {
     }
   }, [clearError, setRequestError]);
 
-  return { queueFollowup, clearQueuedFollowup };
+  const editQueuedFollowup = useCallback(
+    async (onRestoreDraft?: (text: string) => void): Promise<string | null> => {
+      const previous = pendingQueued.current;
+      pendingQueued.current = null;
+      clearError();
+      try {
+        const removed = await clearQueuedAgentFollowup();
+        if (removed) {
+          if (onRestoreDraft) {
+            onRestoreDraft(removed);
+          } else {
+            setDraft(removed);
+          }
+        }
+        return removed;
+      } catch (reason) {
+        pendingQueued.current = previous;
+        setRequestError(reason);
+        return null;
+      }
+    },
+    [clearError, setDraft, setRequestError],
+  );
+
+  return { queueFollowup, clearQueuedFollowup, editQueuedFollowup };
 }

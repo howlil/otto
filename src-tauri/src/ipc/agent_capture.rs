@@ -2,6 +2,8 @@ use crate::agent::{AgentRuntime, StagedCaptureSnapshot};
 #[cfg(windows)]
 use crate::agent::{CapturedImage, CapturedImageOutcome};
 #[cfg(windows)]
+use crate::platform::windows::capture::QuickPreviewOverlay;
+#[cfg(windows)]
 use std::time::Duration;
 #[cfg(windows)]
 use tauri::Manager;
@@ -153,6 +155,25 @@ pub fn agent_configure_capture_source(app: tauri::AppHandle, source: String) -> 
 }
 
 #[tauri::command]
+pub fn agent_configure_capture_mouse_trigger(
+    app: tauri::AppHandle,
+    trigger: String,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        app.state::<crate::platform::windows::capture::CaptureHotkeys>()
+            .configure_mouse_trigger(&trigger)?;
+        app.state::<AgentRuntime>().clear_capture_error();
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, trigger);
+        Err("Mouse capture triggers require Windows.".into())
+    }
+}
+
+#[tauri::command]
 pub fn agent_configure_text_capture_shortcut(
     app: tauri::AppHandle,
     shortcut: String,
@@ -195,10 +216,53 @@ pub fn agent_clear_staged_capture(runtime: State<'_, AgentRuntime>) {
 }
 
 #[tauri::command]
+pub fn agent_remove_staged_capture(runtime: State<'_, AgentRuntime>, id: u64) {
+    runtime.remove_staged_capture(id);
+}
+
+#[tauri::command]
+pub fn agent_update_staged_text(
+    runtime: State<'_, AgentRuntime>,
+    id: u64,
+    text: String,
+) -> Result<StagedCaptureSnapshot, String> {
+    runtime.update_staged_text(id, text)
+}
+
+#[tauri::command]
+pub fn agent_stage_quote(
+    runtime: State<'_, AgentRuntime>,
+    text: String,
+    label: Option<String>,
+) -> Result<StagedCaptureSnapshot, String> {
+    runtime.stage_quote(text, label)
+}
+
+#[tauri::command]
+pub fn agent_stage_history_context(
+    runtime: State<'_, AgentRuntime>,
+    conversation_id: String,
+    message_ids: Option<Vec<String>>,
+) -> Result<StagedCaptureSnapshot, String> {
+    runtime.stage_history_context(conversation_id, message_ids)
+}
+
+#[tauri::command]
+pub fn agent_staged_image_preview(
+    runtime: State<'_, AgentRuntime>,
+    id: u64,
+) -> Result<String, String> {
+    runtime.get_staged_image_preview(id)
+}
+
+#[tauri::command]
 pub async fn agent_capture_now(
     app: tauri::AppHandle,
     source: Option<String>,
 ) -> Result<(), String> {
+    if super::lifecycle::is_restricted(&app) {
+        return Err("Screen capture is disabled during restricted mode.".into());
+    }
     #[cfg(windows)]
     {
         tauri::async_runtime::spawn_blocking(move || {
@@ -219,18 +283,30 @@ pub async fn agent_capture_now(
 }
 
 #[tauri::command]
-pub async fn agent_insert_text(text: String) -> Result<(), String> {
+pub async fn agent_insert_text(
+    app: tauri::AppHandle,
+    text: String,
+    format: Option<String>,
+) -> Result<(), String> {
+    if super::lifecycle::is_restricted(&app) {
+        return Err("Text insertion is disabled during restricted mode.".into());
+    }
     #[cfg(windows)]
     {
-        tauri::async_runtime::spawn_blocking(move || {
-            crate::platform::windows::capture::insert_text_at_caret(&text)
+        let mode = crate::platform::windows::capture::InsertFormat::parse(format.as_deref());
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            crate::platform::windows::capture::insert_text_at_caret_with_format(&text, mode)
         })
         .await
-        .map_err(|_| "Text insertion could not be dispatched.".to_string())?
+        .map_err(|_| "Text insertion could not be dispatched.".to_string())?;
+        if result.is_ok() {
+            app.state::<QuickPreviewOverlay>().on_insert_succeeded();
+        }
+        result
     }
     #[cfg(not(windows))]
     {
-        let _ = text;
+        let _ = (app, text, format);
         Err("Text insertion requires Windows.".into())
     }
 }

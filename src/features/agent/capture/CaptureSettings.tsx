@@ -1,14 +1,17 @@
 import { useEffect } from "react";
 import {
-  SettingBlock,
-  SettingGroup,
+  Button,
+  SettingCard,
   SettingRow,
-  ShortcutRecorder,
+  SettingsHeader,
   StatusMessage,
   Text,
+  Toggle,
 } from "../../../shared/ui";
-import type { AgentPanelModel } from "../model/view-model";
+import type { AgentPanelModel, CaptureShortcutModel } from "../model/view-model";
 import { CaptureDeliveryPicker } from "./CaptureDeliverySection";
+import { CaptureMouseTriggerPicker } from "./CaptureMouseTriggerSection";
+import { CaptureShortcutsSection } from "./CaptureShortcutsSection";
 import {
   CaptureSourceGrid,
   IMAGE_REASON,
@@ -16,38 +19,75 @@ import {
   needsWindowTarget,
   sourceChoices,
 } from "./CaptureSourceSection";
-import {
-  DEFAULT_CAPTURE_SHORTCUT,
-  DEFAULT_TEXT_CAPTURE_SHORTCUT,
-  recordShortcut,
-} from "./shortcut-keys";
+
+function AfterCaptureCard({ capture, busy }: { capture: CaptureShortcutModel; busy: boolean }) {
+  return (
+    <SettingCard
+      title="After capture"
+      help="Decide whether captures wait in the composer or send immediately."
+      icon="send"
+    >
+      <CaptureDeliveryPicker
+        autoSend={Boolean(capture.autoSend)}
+        disabled={busy}
+        onChange={(next) => void capture.setAutoSend?.(next)}
+      />
+      <div className="mt-2.5 space-y-1">
+        <Toggle
+          icon="eye"
+          title="Quick answer preview"
+          help="Show a click-through answer card near your cursor while collapsed"
+          checked={Boolean(capture.quickPreview)}
+          disabled={busy}
+          onChange={(next) => void capture.setQuickPreview?.(next)}
+        />
+        <div className="ml-6 border-l border-otto-line-soft pl-3">
+          <Toggle
+            icon="move"
+            title="Follow cursor"
+            help="Move the preview card with your pointer; off keeps it still for reading"
+            checked={Boolean(capture.quickPreviewFollowCursor)}
+            disabled={busy || !capture.quickPreview}
+            onChange={(next) => void capture.setQuickPreviewFollowCursor?.(next)}
+          />
+        </div>
+      </div>
+    </SettingCard>
+  );
+}
 
 export function CaptureSettings({
   agent,
-  focusShortcut,
+  focusShortcut = false,
+  onOpenShortcuts,
+  onSwitchEngine,
+  showShortcuts = true,
 }: {
   agent: AgentPanelModel;
-  focusShortcut: boolean;
+  focusShortcut?: boolean;
+  onOpenShortcuts?: () => void;
+  onSwitchEngine?: () => void;
+  showShortcuts?: boolean;
 }) {
   const capture = agent.capture;
   const { source, selectSource, sourceReady, sourcePending, savingCapture, available } = capture;
   const busy = !available || savingCapture || sourcePending;
 
   useEffect(() => {
-    if (!focusShortcut || !available) return;
-    const frame = requestAnimationFrame(() => {
-      document.getElementById("otto-capture-shortcut")?.focus({ preventScroll: true });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [focusShortcut, available]);
-
-  useEffect(() => {
     if (needsWindowTarget(source) && sourceReady) void capture.refreshTarget();
   }, [source, sourceReady, capture.refreshTarget]);
 
   return (
-    <div className="space-y-4">
-      <SettingBlock title="Capture source" icon="camera">
+    <div className="space-y-3.5">
+      <SettingsHeader
+        title="Capture"
+        description="Choose what Otto captures and how it responds."
+      />
+      <SettingCard
+        title="Capture source"
+        help="Used by the Capture shortcut and composer camera menu."
+        icon="camera"
+      >
         <CaptureSourceGrid
           value={source}
           choices={sourceChoices(agent.readiness.imageTransport)}
@@ -55,11 +95,19 @@ export function CaptureSettings({
           onChange={(next) => void selectSource(next)}
         />
         {!agent.readiness.imageTransport && (
-          <Text as="p" variant="caption" className="mt-2 text-otto-text-tertiary">
+          <StatusMessage
+            tone="info"
+            className="mt-2.5 text-otto-text-tertiary"
+            action={
+              onSwitchEngine && agent.readiness.status !== "checking"
+                ? { label: "Switch engine", onClick: onSwitchEngine }
+                : undefined
+            }
+          >
             {agent.readiness.status === "checking"
               ? "Checking what this provider accepts…"
               : IMAGE_REASON}
-          </Text>
+          </StatusMessage>
         )}
         {available && sourcePending && (
           <Text as="p" variant="caption" className="mt-2 text-otto-text-tertiary" role="status">
@@ -76,56 +124,37 @@ export function CaptureSettings({
           </StatusMessage>
         )}
         {needsWindowTarget(source) && sourceReady && <LastWindow {...capture} />}
-      </SettingBlock>
-      <SettingBlock title="After capture" icon="send">
-        <CaptureDeliveryPicker
-          autoSend={Boolean(capture.autoSend)}
-          disabled={busy}
-          onChange={(next) => void capture.setAutoSend?.(next)}
+      </SettingCard>
+      <AfterCaptureCard capture={capture} busy={busy} />
+      <SettingCard
+        title="Mouse trigger"
+        help="Always launches Region snip — drag an area or tap to arm."
+        icon="mouse"
+      >
+        <CaptureMouseTriggerPicker
+          value={capture.mouseTrigger ?? "off"}
+          imageTransport={agent.readiness.imageTransport}
+          disabled={!available || Boolean(capture.mouseTriggerPending)}
+          onChange={(next) => void capture.selectMouseTrigger?.(next)}
         />
-      </SettingBlock>
-      <SettingGroup title="Shortcuts">
-        <SettingRow
-          icon="camera"
-          title="Capture shortcut"
-          titleHint="Runs the capture source chosen above"
-          htmlFor="otto-capture-shortcut"
-        >
-          <ShortcutRecorder
-            id="otto-capture-shortcut"
-            value={capture.shortcut}
-            defaultValue={DEFAULT_CAPTURE_SHORTCUT}
-            disabled={busy || !sourceReady}
-            record={recordShortcut}
-            onRecord={(next) => void capture.saveShortcut(next)}
-          />
-        </SettingRow>
-        <SettingRow
-          icon="textSelect"
-          title="Selected text shortcut"
-          titleHint="Grabs highlighted text directly"
-          htmlFor="otto-text-capture-shortcut"
-        >
-          <ShortcutRecorder
-            id="otto-text-capture-shortcut"
-            value={capture.textShortcut ?? DEFAULT_TEXT_CAPTURE_SHORTCUT}
-            defaultValue={DEFAULT_TEXT_CAPTURE_SHORTCUT}
-            disabled={busy || !sourceReady}
-            record={recordShortcut}
-            onRecord={(next) => void capture.saveTextShortcut?.(next)}
-          />
-        </SettingRow>
-        {!available && (
-          <StatusMessage tone="info" className="mt-1">
-            Capture shortcuts can only be configured in Otto for Windows.
-          </StatusMessage>
-        )}
-        {capture.captureMessage && (
-          <StatusMessage tone="info" className="mt-1">
-            {capture.captureMessage}
-          </StatusMessage>
-        )}
-      </SettingGroup>
+      </SettingCard>
+      {showShortcuts ? (
+        <CaptureShortcutsSection capture={capture} busy={busy} focusShortcut={focusShortcut} />
+      ) : (
+        onOpenShortcuts && (
+          <SettingCard>
+            <SettingRow
+              icon="keyboard"
+              title="Keyboard shortcuts"
+              help="Manage capture, text, and answer hotkeys"
+            >
+              <Button variant="secondary" size="xs" onClick={onOpenShortcuts}>
+                Open Shortcuts
+              </Button>
+            </SettingRow>
+          </SettingCard>
+        )
+      )}
     </div>
   );
 }

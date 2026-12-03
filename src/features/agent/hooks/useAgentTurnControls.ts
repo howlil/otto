@@ -1,7 +1,9 @@
 import { useCallback, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { askAgent } from "../../../platform/tauri/agent";
 import {
+  continueStoppedTurn,
   editAndRerunAgentTurn,
+  forkEditAgentTurn,
   respondAgentPermission,
   retryAgentLastTurn,
 } from "../../../platform/tauri/agent-controls";
@@ -54,8 +56,10 @@ function useTrackedTurn(params: TurnControlsParams) {
     refreshProvider,
   } = params;
   return useCallback(
-    async (requestText: string, invokeTurn: () => Promise<AcceptedAgentRun>) => {
-      if (busy || isRuntimePending() || submitted.current || readiness.status !== "ready") return;
+    async (requestText: string, invokeTurn: () => Promise<AcceptedAgentRun>): Promise<boolean> => {
+      if (busy || isRuntimePending() || submitted.current || readiness.status !== "ready") {
+        return false;
+      }
       clearError();
       const request: SubmittedDraft = {
         text: requestText,
@@ -66,13 +70,14 @@ function useTrackedTurn(params: TurnControlsParams) {
       setSubmissionPending(true);
       try {
         const accepted = await invokeTurn();
-        markAccepted(request, accepted.runId);
+        return markAccepted(request, accepted.runId);
       } catch (reason) {
-        if (submitted.current !== request) return;
+        if (submitted.current !== request) return false;
         submitted.current = null;
         setSubmissionPending(false);
         setRequestError(reason);
         void refreshProvider();
+        return false;
       }
     },
     [
@@ -91,52 +96,60 @@ function useTrackedTurn(params: TurnControlsParams) {
 }
 
 export function useAgentTurnControls(params: TurnControlsParams) {
-  const {
-    snapshot,
-    provider,
-    model,
-    thinkingEffort,
-    mode,
-    profile,
-    setMode,
-    clearError,
-    setRequestError,
-  } = params;
+  const { snapshot, provider, model, thinkingEffort, mode, profile, clearError, setRequestError } =
+    params;
   const runTrackedTurn = useTrackedTurn(params);
   const queue = useAgentFollowupQueue(params);
+
+  const turnOptions = useCallback(
+    (modeOverride?: LearningMode) => ({
+      model,
+      thinkingEffort,
+      mode: modeOverride ?? mode,
+      profile,
+    }),
+    [mode, model, profile, thinkingEffort],
+  );
 
   const retryLast = useCallback(async () => {
     const lastUser = [...snapshot.messages].reverse().find((message) => message.role === "user");
     if (!lastUser) return;
-    await runTrackedTurn(lastUser.text, () =>
-      retryAgentLastTurn(provider, { model, thinkingEffort, mode, profile }),
-    );
-  }, [mode, model, profile, provider, runTrackedTurn, snapshot.messages, thinkingEffort]);
+    await runTrackedTurn(lastUser.text, () => retryAgentLastTurn(provider, turnOptions()));
+  }, [provider, runTrackedTurn, snapshot.messages, turnOptions]);
 
   const editPrompt = useCallback(
     async (messageId: string, nextText: string) => {
       const trimmed = nextText.trim();
       if (!trimmed) return;
       await runTrackedTurn(trimmed, () =>
-        editAndRerunAgentTurn(messageId, trimmed, provider, {
-          model,
-          thinkingEffort,
-          mode,
-          profile,
-        }),
+        editAndRerunAgentTurn(messageId, trimmed, provider, turnOptions()),
       );
     },
-    [mode, model, profile, provider, runTrackedTurn, thinkingEffort],
+    [provider, runTrackedTurn, turnOptions],
+  );
+
+  const forkEditPrompt = useCallback(
+    async (messageId: string, nextText: string, modeOverride?: LearningMode): Promise<boolean> => {
+      const trimmed = nextText.trim();
+      if (!trimmed) return false;
+      return runTrackedTurn(trimmed, () =>
+        forkEditAgentTurn(messageId, trimmed, provider, turnOptions(modeOverride)),
+      );
+    },
+    [provider, runTrackedTurn, turnOptions],
+  );
+
+  const continueStopped = useCallback(
+    async (modeOverride?: LearningMode): Promise<boolean> =>
+      runTrackedTurn("Continue", () => continueStoppedTurn(provider, turnOptions(modeOverride))),
+    [provider, runTrackedTurn, turnOptions],
   );
 
   const sendFollowupChip = useCallback(
     async (chipMode: LearningMode, chipPrompt: string) => {
-      setMode(chipMode);
-      await runTrackedTurn(chipPrompt, () =>
-        askAgent(chipPrompt, provider, { model, thinkingEffort, mode: chipMode, profile }),
-      );
+      await runTrackedTurn(chipPrompt, () => askAgent(chipPrompt, provider, turnOptions(chipMode)));
     },
-    [model, profile, provider, runTrackedTurn, setMode, thinkingEffort],
+    [provider, runTrackedTurn, turnOptions],
   );
 
   const respondPermission = useCallback(
@@ -151,5 +164,13 @@ export function useAgentTurnControls(params: TurnControlsParams) {
     [clearError, setRequestError],
   );
 
-  return { retryLast, editPrompt, sendFollowupChip, respondPermission, ...queue };
+  return {
+    retryLast,
+    editPrompt,
+    forkEditPrompt,
+    continueStopped,
+    sendFollowupChip,
+    respondPermission,
+    ...queue,
+  };
 }

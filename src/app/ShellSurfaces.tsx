@@ -34,13 +34,16 @@ export function SurfaceBody({
       agent={agent}
       settingsButtonRef={shell.settingsButton}
       onSettings={() => shell.openSettings()}
-      onConfigureCapture={() => shell.openSettings("capture", "capture-shortcut")}
+      onConfigureCapture={() => shell.openSettings("shortcuts", "capture-shortcut")}
       eventMotion={shell.eventMotion}
       onMeasured={onContentMeasured}
       reducedMotion={shell.reducedMotion}
       compactCircle={shell.compactCircle}
       compactStyleLocked={shell.ottoOs}
       onToggleCompactStyle={shell.toggleCompactStyle}
+      showTempPin={shell.prefs.clickOutside}
+      tempPinned={Boolean(shell.tempPinned)}
+      onToggleTempPin={shell.toggleTempPin}
     />
   );
 }

@@ -11,6 +11,7 @@ const MAX_CAPTURE_EDGE: u32 = 1920;
 const MAX_SCROLL_CAPTURE_HEIGHT: u32 = 8192;
 const MAX_ENCODED_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DECODED_CAPTURE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_THUMBNAIL_EDGE: u32 = 96;
 const PNG_MAGIC: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const STAGED_FILE_PREFIX: &str = "otto-capture-";
 
@@ -91,6 +92,64 @@ pub(in crate::agent::providers) fn encode_png_capture(path: &Path) -> Result<Str
         return Err("Captured image could not be reduced to the supported size.".into());
     }
     Ok(STANDARD.encode(payload))
+}
+
+pub(in crate::agent) fn png_data_url(path: &Path) -> Result<String, String> {
+    let encoded = encode_png_capture(path)?;
+    Ok(format!("data:image/png;base64,{encoded}"))
+}
+
+pub(in crate::agent) fn png_thumbnail_and_size(path: &Path) -> Option<(u32, u32, String)> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_CAPTURE_BYTES || !bytes.starts_with(&PNG_MAGIC)
+    {
+        return None;
+    }
+    let decoder = png::Decoder::new(Cursor::new(&bytes));
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let (orig_w, orig_h) = (info.width, info.height);
+    if orig_w == 0 || orig_h == 0 {
+        return None;
+    }
+    let buffer_size = reader
+        .output_buffer_size()
+        .filter(|size| *size <= MAX_DECODED_CAPTURE_BYTES)?;
+    let mut decoded = vec![0; buffer_size];
+    let frame = reader.next_frame(&mut decoded).ok()?;
+    let rgba = to_rgba(&decoded[..frame.buffer_size()], frame.color_type)?;
+    let scale = (MAX_THUMBNAIL_EDGE as f64 / frame.width.max(frame.height) as f64).min(1.0);
+    let thumb_w = (frame.width as f64 * scale).round().max(1.0) as u32;
+    let thumb_h = (frame.height as f64 * scale).round().max(1.0) as u32;
+    let resized = resize_rgba(&rgba, frame.width, frame.height, thumb_w, thumb_h);
+    let mut output = Vec::new();
+    let mut encoder = png::Encoder::new(&mut output, thumb_w, thumb_h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder
+        .write_header()
+        .and_then(|mut writer| writer.write_image_data(&resized))
+        .ok()?;
+    Some((
+        orig_w,
+        orig_h,
+        format!("data:image/png;base64,{}", STANDARD.encode(output)),
+    ))
+}
+
+fn to_rgba(source: &[u8], color_type: png::ColorType) -> Option<Vec<u8>> {
+    match color_type {
+        png::ColorType::Rgba => Some(source.to_vec()),
+        png::ColorType::Rgb => {
+            let mut out = Vec::with_capacity((source.len() / 3) * 4);
+            for chunk in source.chunks_exact(3) {
+                out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
 }
 
 fn png_is_within_edge(bytes: &[u8]) -> Result<bool, String> {

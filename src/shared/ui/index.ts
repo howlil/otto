@@ -27,7 +27,7 @@ export {
   type Choice,
 } from "./Field";
 export { Range, TextArea, Toggle } from "./FieldControls";
-export { SettingBlock, SettingGroup, SettingRow } from "./SettingRow";
+export { SettingBlock, SettingCard, SettingGroup, SettingRow, SettingsHeader } from "./SettingRow";
 export {
   ShortcutRecorder,
   shortcutKeys,

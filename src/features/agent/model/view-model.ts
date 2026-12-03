@@ -1,10 +1,13 @@
 import type {
+  AgentConversationDetail,
   AgentConversationSummary,
   AgentProviderDescriptor,
   AgentProvider,
   AgentSnapshot,
   AssistantProfile,
+  CaptureMouseTrigger,
   CaptureSource,
+  InsertFormat,
   LearningMode,
   ProviderReadiness,
   StagedCapture,
@@ -30,11 +33,22 @@ export type AgentTranscriptModel = {
   sendFollowupChip?: (mode: LearningMode, prompt: string) => Promise<void>;
   retryLast?: () => Promise<void>;
   editPrompt?: (messageId: string, text: string) => Promise<void>;
+  forkEditPrompt?: (messageId: string, text: string) => Promise<boolean>;
+  continueStopped?: () => Promise<boolean>;
   queueFollowup?: () => Promise<void>;
+  editQueuedFollowup?: () => Promise<string | null>;
   clearQueuedFollowup?: () => Promise<void>;
+  getInsertTargetTitle?: () => Promise<string | null>;
   respondPermission?: (requestId: string, allow: boolean) => Promise<void>;
   clearStaged?: () => Promise<void>;
+  removeStaged?: (id: number) => Promise<void>;
+  editStagedText?: (id: number, text: string) => Promise<StagedCapture>;
+  loadStagedImage?: (id: number) => Promise<string>;
+  stageQuote?: (text: string, label?: string) => Promise<StagedCapture>;
+  attachHistoryContext?: (conversationId: string, messageIds?: string[]) => Promise<StagedCapture>;
   stageImage?: (file: Blob, label?: string) => Promise<StagedCapture>;
+  skipProfileOnce?: boolean;
+  toggleSkipProfileOnce?: () => void;
   error: string | null;
   busy: boolean;
   captureBusy: boolean;
@@ -63,6 +77,19 @@ export type CaptureShortcutModel = {
   saveTextShortcut?: (next?: string) => Promise<void>;
   autoSend?: boolean;
   setAutoSend?: (next: boolean) => Promise<void>;
+  quickPreview?: boolean;
+  setQuickPreview?: (next: boolean) => Promise<void>;
+  quickPreviewFollowCursor?: boolean;
+  setQuickPreviewFollowCursor?: (next: boolean) => Promise<void>;
+  quickPreviewShortcut?: string;
+  saveQuickPreviewShortcut?: (next?: string) => Promise<void>;
+  insertShortcut?: string;
+  saveInsertShortcut?: (next?: string) => Promise<void>;
+  followupShortcut?: string;
+  saveFollowupShortcut?: (next?: string) => Promise<void>;
+  mouseTrigger?: CaptureMouseTrigger;
+  selectMouseTrigger?: (trigger: CaptureMouseTrigger) => Promise<void>;
+  mouseTriggerPending?: boolean;
   captureMessage: string;
   savingCapture: boolean;
   available: boolean;
@@ -73,6 +100,7 @@ export type AgentHistoryModel = {
   conversations: AgentConversationSummary[];
   query: string;
   setQuery: (query: string) => void;
+  lastQuery?: string;
   serverFiltered?: boolean;
   exportedId?: string | null;
   pending: boolean;
@@ -82,13 +110,15 @@ export type AgentHistoryModel = {
   rename: (id: string, title: string) => Promise<boolean>;
   remove: (id: string) => Promise<boolean>;
   removeAll: () => Promise<boolean>;
+  pin?: (id: string, pinned: boolean) => Promise<boolean>;
+  peek?: (id: string) => Promise<AgentConversationDetail | null>;
   exportMarkdown?: (id: string) => Promise<boolean>;
 };
 
 export type AgentPanelModel = AgentTranscriptModel & {
   capture: CaptureShortcutModel;
   captureNow: (source?: CaptureSource) => Promise<void>;
-  insertText: (text: string) => Promise<void>;
+  insertText: (text: string, format?: InsertFormat) => Promise<void>;
   history: AgentHistoryModel;
   providers: AgentProviderDescriptor[];
   provider: AgentProvider;

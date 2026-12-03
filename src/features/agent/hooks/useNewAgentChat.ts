@@ -55,6 +55,7 @@ type NewChatParams = {
   busy: boolean;
   isRuntimePending: () => boolean;
   clearError: () => void;
+  restorePreferredSelection?: () => void;
   setModelValue: Dispatch<SetStateAction<string | null>>;
   setThinkingEffortValue: Dispatch<SetStateAction<string | null>>;
   setRequestError: (reason: unknown) => void;
@@ -66,6 +67,7 @@ export function useNewAgentChat(params: NewChatParams) {
     busy,
     isRuntimePending,
     clearError,
+    restorePreferredSelection,
     setModelValue,
     setThinkingEffortValue,
     setRequestError,
@@ -78,8 +80,12 @@ export function useNewAgentChat(params: NewChatParams) {
     try {
       await newAgentChat();
       submitted.current = null;
-      setModelValue(null);
-      setThinkingEffortValue(null);
+      if (restorePreferredSelection) {
+        restorePreferredSelection();
+      } else {
+        setModelValue(null);
+        setThinkingEffortValue(null);
+      }
       return true;
     } catch (reason) {
       setRequestError(reason);
@@ -89,6 +95,7 @@ export function useNewAgentChat(params: NewChatParams) {
     busy,
     clearError,
     isRuntimePending,
+    restorePreferredSelection,
     setModelValue,
     setRequestError,
     setThinkingEffortValue,

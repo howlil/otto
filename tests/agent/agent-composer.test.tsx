@@ -16,6 +16,7 @@ function Harness({
   canSend = true,
   imageTransport = true,
   captureSource = "window",
+  onCaptureSource,
 }: {
   initial?: string;
   busy?: boolean;
@@ -23,6 +24,7 @@ function Harness({
   canSend?: boolean;
   imageTransport?: boolean;
   captureSource?: "selectedText" | "window";
+  onCaptureSource?: (source: "region" | "window" | "scrollingWindow" | "fullScreen") => void;
 }) {
   const [draft, setDraft] = useState(initial);
   return (
@@ -41,6 +43,7 @@ function Harness({
       onCapture={() => {
         captures += 1;
       }}
+      onCaptureSource={onCaptureSource}
       send={async () => {
         sends += 1;
       }}
@@ -146,9 +149,18 @@ describe("Agent composer run controls", () => {
     expect(screen.queryByRole("button", { name: "Capture selected screen source" })).toBeNull();
   });
 
-  test("the image action is hidden for selected-text capture", () => {
-    render(<Harness captureSource="selectedText" />);
-    expect(screen.queryByRole("button", { name: "Capture selected screen source" })).toBeNull();
+  test("the visual capture button stays available for selected-text capture and falls back to region snip", async () => {
+    const pickedSources: string[] = [];
+    render(
+      <Harness
+        captureSource="selectedText"
+        onCaptureSource={(source) => pickedSources.push(source)}
+      />,
+    );
+    const capture = screen.getByRole("button", { name: "Capture selected screen source" });
+    fireEvent.click(capture);
+    await settled();
+    expect(pickedSources).toEqual(["region"]);
   });
 
   test("capture is disabled for the duration of an active run", () => {

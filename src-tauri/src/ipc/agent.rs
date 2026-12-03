@@ -116,6 +116,21 @@ pub fn agent_history_export_markdown(
     runtime.history_export_markdown(&conversation_id)
 }
 #[tauri::command]
+pub fn agent_history_pin(
+    runtime: State<'_, AgentRuntime>,
+    conversation_id: String,
+    pinned: bool,
+) -> Result<(), String> {
+    runtime.history_pin(&conversation_id, pinned)
+}
+#[tauri::command]
+pub fn agent_history_peek(
+    runtime: State<'_, AgentRuntime>,
+    conversation_id: String,
+) -> Result<crate::agent::ConversationRecord, String> {
+    runtime.history_peek(&conversation_id)
+}
+#[tauri::command]
 pub async fn agent_history_open(
     runtime: State<'_, AgentRuntime>,
     conversation_id: String,
@@ -225,6 +240,7 @@ pub fn agent_unsubscribe(subscriptions: State<'_, AgentSubscriptions>, subscript
     subscriptions.unsubscribe(subscription_id);
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn agent_ask(
     runtime: State<'_, AgentRuntime>,
     text: String,
@@ -233,9 +249,18 @@ pub async fn agent_ask(
     thinking_effort: Option<String>,
     mode: Option<String>,
     profile: Option<AssistantProfile>,
+    skip_profile: Option<bool>,
 ) -> Result<AcceptedRun, String> {
     runtime
-        .ask_with_guidance(text, provider, model, thinking_effort, mode, profile)
+        .ask_with_guidance(
+            text,
+            provider,
+            model,
+            thinking_effort,
+            mode,
+            profile,
+            skip_profile.unwrap_or(false),
+        )
         .await
 }
 
@@ -280,6 +305,24 @@ pub async fn agent_edit_and_rerun(
     options: TurnOptions,
 ) -> Result<AcceptedRun, String> {
     runtime.edit_and_rerun(message_id, text, options).await
+}
+
+#[tauri::command]
+pub async fn agent_fork_edit_turn(
+    runtime: State<'_, AgentRuntime>,
+    message_id: String,
+    text: String,
+    options: TurnOptions,
+) -> Result<AcceptedRun, String> {
+    runtime.fork_and_edit_turn(message_id, text, options).await
+}
+
+#[tauri::command]
+pub async fn agent_continue_stopped(
+    runtime: State<'_, AgentRuntime>,
+    options: TurnOptions,
+) -> Result<AcceptedRun, String> {
+    runtime.continue_stopped_turn(options).await
 }
 
 #[tauri::command]

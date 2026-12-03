@@ -1,15 +1,15 @@
-import {
-  ActiveIndicatorGroup,
-  IconButton,
-  SettingBlock,
-  StatusMessage,
-  Text,
-} from "../../../shared/ui";
 import type {
   AgentProvider,
   AgentProviderDescriptor,
   ProviderReadiness,
 } from "../../../platform/tauri";
+import {
+  ActiveIndicatorGroup,
+  IconButton,
+  SettingCard,
+  StatusMessage,
+  Text,
+} from "../../../shared/ui";
 import { MissingProviders } from "./MissingProviders";
 import { ProviderChoice } from "./ProviderChoice";
 
@@ -77,7 +77,7 @@ function ReadinessProblem({
   return (
     <StatusMessage
       tone="warn"
-      className="mt-2 text-otto-text-tertiary"
+      className="mt-2.5 text-otto-text-tertiary"
       title={providerStatus}
       action={{ label: "Retry", onClick: onRetry }}
     >
@@ -99,8 +99,9 @@ export function ProviderSettings({
   const available = providers.filter((candidate) => candidate.installed);
   const missing = providers.filter((candidate) => !candidate.installed);
   return (
-    <SettingBlock
+    <SettingCard
       title="AI Engine"
+      help="Detected from local CLI tools on this PC."
       icon="assistant"
       action={
         <ProviderHeaderActions
@@ -138,6 +139,6 @@ export function ProviderSettings({
       </fieldset>
       <ReadinessProblem readiness={readiness} providerStatus={providerStatus} onRetry={onRetry} />
       <MissingProviders providers={missing} onRetry={onRetry} />
-    </SettingBlock>
+    </SettingCard>
   );
 }

@@ -1,54 +1,67 @@
 use super::{
-    image::{MAX_EDGE, MAX_PIXELS, capture_rgba, capture_screen_rect, write_png_capture},
-    region_overlay::{RegionOverlay, paint_border, show_overlay_rect, verify_capture_exclusion},
-    region_scroll::RegionScrollCanvas,
-    region_state::{RegionRect, SelectionAction, SelectionPhase, SelectionState},
-    scroll::RgbaFrame,
+    mouse_trigger::{PendingHandoffGuard, begin_region_session},
+    region_overlay::{
+        RegionOverlay, paint_overlay, show_overlay_crosshair, show_overlay_rect,
+        verify_capture_exclusion,
+    },
+    region_scroll::{RegionScrollCanvas, finalize_region_capture},
+    region_scroll_worker::RegionScrollWorker,
+    region_state::{SelectionAction, SelectionPhase, SelectionState},
 };
 use crate::agent::CapturedImageOutcome;
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
-    mem::size_of,
     ptr::null_mut,
+    sync::atomic::{AtomicIsize, Ordering},
 };
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
-    Graphics::{
-        Dwm::DwmFlush,
-        Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint},
-    },
     UI::WindowsAndMessaging::{
-        CallNextHookEx, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics, HHOOK,
+        CallNextHookEx, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, HHOOK,
         HTTRANSPARENT, KBDLLHOOKSTRUCT, KillTimer, MA_NOACTIVATEANDEAT, MSG, MSLLHOOKSTRUCT,
-        PostMessageW, PostQuitMessage, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN, SW_HIDE, SetTimer, SetWindowsHookExW, ShowWindow, TranslateMessage,
-        UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-        WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT, WM_TIMER,
+        PostMessageW, PostQuitMessage, SW_HIDE, SetTimer, SetWindowsHookExW, ShowWindow,
+        TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_ERASEBKGND,
+        WM_MOUSEACTIVATE, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_PAINT,
+        WM_TIMER,
     },
 };
 
 const WM_REGION_SYNC: u32 = WM_APP + 31;
 const WM_REGION_FINISH: u32 = WM_APP + 32;
+const WM_REGION_SCROLL_SYNC: u32 = WM_APP + 33;
 const TIMER_DEADLINE_ID: usize = 1;
 const TIMER_CANCEL_RELEASE_ID: usize = 2;
-const TIMER_SCROLL_SAMPLE_ID: usize = 3;
-const TIMER_SCROLL_SETTLE_ID: usize = 4;
 const SELECTION_DEADLINE_MS: u32 = 60_000;
 const CANCEL_RELEASE_MS: u32 = 500;
-const SCROLL_SAMPLE_MS: u32 = 90;
-const SCROLL_SETTLE_MS: u32 = 260;
+
+static ACTIVE_REGION_HWND: AtomicIsize = AtomicIsize::new(0);
+
+pub fn cancel_active_region_session() {
+    let raw = ACTIVE_REGION_HWND.swap(0, Ordering::SeqCst);
+    if raw != 0 {
+        unsafe {
+            PostMessageW(raw as HWND, WM_REGION_FINISH, 0, 0);
+        }
+    }
+}
 
 thread_local! {
     static ACTIVE_HWND: Cell<isize> = const { Cell::new(0) };
     static SELECTION_STATE: Cell<SelectionState> = const { Cell::new(SelectionState::new()) };
     static SYNC_QUEUED: Cell<bool> = const { Cell::new(false) };
     static CANCEL_TIMER_ARMED: Cell<bool> = const { Cell::new(false) };
-    static SCROLL_SAMPLE_ARMED: Cell<bool> = const { Cell::new(false) };
-    static CAPTURED_WHEEL_TICKS: Cell<u32> = const { Cell::new(0) };
-    static SCROLL_INIT_ATTEMPTED: Cell<bool> = const { Cell::new(false) };
+    static PENDING_WHEEL_DELTA: Cell<i32> = const { Cell::new(0) };
     static SHOWN_ONCE: Cell<bool> = const { Cell::new(false) };
-    static SCROLL_CANVAS: RefCell<Option<RegionScrollCanvas>> = const { RefCell::new(None) };
+    static SCROLL_WORKER: RefCell<Option<RegionScrollWorker>> = const { RefCell::new(None) };
+}
+
+fn reset_session_locals() {
+    SYNC_QUEUED.set(false);
+    CANCEL_TIMER_ARMED.set(false);
+    PENDING_WHEEL_DELTA.set(0);
+    SHOWN_ONCE.set(false);
+    SCROLL_WORKER.with(|slot| *slot.borrow_mut() = None);
 }
 
 struct SessionScope;
@@ -56,28 +69,19 @@ struct SessionScope;
 impl SessionScope {
     fn enter(hwnd: HWND) -> Self {
         ACTIVE_HWND.set(hwnd as isize);
+        ACTIVE_REGION_HWND.store(hwnd as isize, Ordering::SeqCst);
         SELECTION_STATE.set(SelectionState::new());
-        SYNC_QUEUED.set(false);
-        CANCEL_TIMER_ARMED.set(false);
-        SCROLL_SAMPLE_ARMED.set(false);
-        CAPTURED_WHEEL_TICKS.set(0);
-        SCROLL_INIT_ATTEMPTED.set(false);
-        SHOWN_ONCE.set(false);
-        SCROLL_CANVAS.with(|slot| *slot.borrow_mut() = None);
+        reset_session_locals();
         Self
     }
 }
 
 impl Drop for SessionScope {
     fn drop(&mut self) {
+        let current = ACTIVE_HWND.get();
+        let _ = ACTIVE_REGION_HWND.compare_exchange(current, 0, Ordering::SeqCst, Ordering::SeqCst);
         ACTIVE_HWND.set(0);
-        SYNC_QUEUED.set(false);
-        CANCEL_TIMER_ARMED.set(false);
-        SCROLL_SAMPLE_ARMED.set(false);
-        CAPTURED_WHEEL_TICKS.set(0);
-        SCROLL_INIT_ATTEMPTED.set(false);
-        SHOWN_ONCE.set(false);
-        SCROLL_CANVAS.with(|slot| *slot.borrow_mut() = None);
+        reset_session_locals();
     }
 }
 
@@ -107,16 +111,15 @@ impl Drop for HookGuard {
     }
 }
 
-struct TimerGuard {
-    hwnd: HWND,
-    id: usize,
-}
+struct SessionTimers(HWND);
 
-impl Drop for TimerGuard {
+impl Drop for SessionTimers {
     fn drop(&mut self) {
-        if !self.hwnd.is_null() {
-            unsafe {
-                KillTimer(self.hwnd, self.id);
+        if !self.0.is_null() {
+            for id in [TIMER_CANCEL_RELEASE_ID, TIMER_DEADLINE_ID] {
+                unsafe {
+                    KillTimer(self.0, id);
+                }
             }
         }
     }
@@ -143,7 +146,12 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     if code >= 0 && lparam != 0 {
         let info = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
         let mut state = SELECTION_STATE.get();
+        let prev_ticks = state.wheel_ticks;
         let action = state.on_mouse_input(wparam as u32, info.pt.x, info.pt.y, info.mouseData);
+        if state.wheel_ticks != prev_ticks {
+            let delta = ((info.mouseData >> 16) as u16) as i16;
+            PENDING_WHEEL_DELTA.set(PENDING_WHEEL_DELTA.get().saturating_add(i32::from(delta)));
+        }
         SELECTION_STATE.set(state);
         dispatch_action(action);
         if action.swallow {
@@ -157,7 +165,15 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     if code >= 0 && lparam != 0 {
         let info = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let mut state = SELECTION_STATE.get();
+        let prev_ticks = state.wheel_ticks;
         let action = state.on_key(wparam as u32, info.vkCode);
+        if state.wheel_ticks != prev_ticks {
+            PENDING_WHEEL_DELTA.set(
+                PENDING_WHEEL_DELTA
+                    .get()
+                    .saturating_add(i32::from(state.last_wheel_delta)),
+            );
+        }
         SELECTION_STATE.set(state);
         dispatch_action(action);
         if action.swallow {
@@ -167,67 +183,69 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
 }
 
-fn monitor_bounds_at(x: i32, y: i32) -> RegionRect {
-    unsafe {
-        let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
-        if !monitor.is_null() {
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = size_of::<MONITORINFO>() as u32;
-            if GetMonitorInfoW(monitor, &mut info) != 0 {
-                return RegionRect {
-                    left: info.rcMonitor.left,
-                    top: info.rcMonitor.top,
-                    right: info.rcMonitor.right,
-                    bottom: info.rcMonitor.bottom,
-                };
-            }
+fn sync_scroll_worker(state: SelectionState) {
+    let delta = PENDING_WHEEL_DELTA.replace(0);
+    SCROLL_WORKER.with(|slot| {
+        if let Some(worker) = slot.borrow().as_ref() {
+            worker.sync_selection(state, delta);
         }
-    }
-    virtual_screen_bounds()
+    });
 }
 
-fn capture_monitor_frame(bounds: RegionRect) -> Result<RgbaFrame, String> {
-    capture_rgba(
-        null_mut(),
-        bounds.width(),
-        bounds.height(),
-        Some((bounds.left, bounds.top)),
+fn pause_scroll_worker() {
+    PENDING_WHEEL_DELTA.set(0);
+    SCROLL_WORKER.with(|slot| {
+        if let Some(worker) = slot.borrow().as_ref() {
+            worker.pause();
+        }
+    });
+}
+
+fn apply_worker_scroll_update(hwnd: HWND) {
+    let update = SCROLL_WORKER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(RegionScrollWorker::latest_visual_update)
+    });
+    let Some(update) = update else {
+        return;
+    };
+    let mut state = SELECTION_STATE.get();
+    if !is_scroll_phase(state.phase)
+        || state.start_x != update.start_x
+        || state.start_y != update.start_y
+    {
+        return;
+    }
+    if update.scrolled {
+        state.scrolled = true;
+    }
+    let anchor_changed = state.update_scroll_anchor(update.visual_start_y);
+    SELECTION_STATE.set(state);
+    if anchor_changed && show_overlay_rect(hwnd, state.visual_rect()) {
+        check_capture_exclusion(hwnd, &mut state);
+    }
+}
+
+fn hide_and_quit(hwnd: HWND) {
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+        PostQuitMessage(0);
+    }
+}
+
+fn is_scroll_phase(phase: SelectionPhase) -> bool {
+    matches!(
+        phase,
+        SelectionPhase::Dragging | SelectionPhase::HoldingTrigger
     )
 }
 
-fn ensure_scroll_canvas_initialized(start_x: i32, start_y: i32) {
-    if SCROLL_INIT_ATTEMPTED.replace(true) {
-        return;
-    }
-    let monitor = monitor_bounds_at(start_x, start_y);
-    if let Ok(initial) = capture_monitor_frame(monitor) {
-        let canvas =
-            RegionScrollCanvas::new(monitor, initial, MAX_EDGE as usize, MAX_PIXELS as usize);
-        SCROLL_CANVAS.with(|slot| *slot.borrow_mut() = Some(canvas));
-    }
-}
-
-fn sample_scroll_step(hwnd: HWND, state: &mut SelectionState) {
-    let monitor =
-        SCROLL_CANVAS.with(|slot| slot.borrow().as_ref().map(RegionScrollCanvas::monitor));
-    let Some(monitor) = monitor else {
-        return;
-    };
-    let Ok(frame) = capture_monitor_frame(monitor) else {
-        return;
-    };
-    let updated_anchor = SCROLL_CANVAS.with(|slot| {
-        let mut borrow = slot.borrow_mut();
-        let canvas = borrow.as_mut()?;
-        canvas.push_frame(frame, state.last_wheel_delta);
-        Some(canvas.visual_anchor_y(state.start_y))
-    });
-    CAPTURED_WHEEL_TICKS.set(state.wheel_ticks);
-    if let Some(anchor_y) = updated_anchor
-        && state.update_scroll_anchor(anchor_y)
-    {
+fn check_capture_exclusion(hwnd: HWND, state: &mut SelectionState) {
+    if !SHOWN_ONCE.replace(true) && !verify_capture_exclusion(hwnd) {
+        state.phase = SelectionPhase::ProtectionFailed;
         SELECTION_STATE.set(*state);
-        show_overlay_rect(hwnd, state.visual_rect());
+        hide_and_quit(hwnd);
     }
 }
 
@@ -243,104 +261,85 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_MOUSEACTIVATE => MA_NOACTIVATEANDEAT as LRESULT,
         WM_NCHITTEST => HTTRANSPARENT as LRESULT,
         WM_PAINT => {
-            paint_border(hwnd);
+            paint_overlay(hwnd);
             0
         }
         WM_REGION_SYNC => {
             SYNC_QUEUED.set(false);
             let mut state = SELECTION_STATE.get();
             match state.phase {
-                SelectionPhase::Dragging => {
-                    ensure_scroll_canvas_initialized(state.start_x, state.start_y);
-                    if state.scrolled && state.wheel_ticks != CAPTURED_WHEEL_TICKS.get() {
-                        if !SCROLL_SAMPLE_ARMED.replace(true) {
-                            unsafe {
-                                SetTimer(hwnd, TIMER_SCROLL_SAMPLE_ID, SCROLL_SAMPLE_MS, None);
-                            }
-                        }
-                        unsafe {
-                            SetTimer(hwnd, TIMER_SCROLL_SETTLE_ID, SCROLL_SETTLE_MS, None);
-                        }
+                SelectionPhase::Armed => {
+                    pause_scroll_worker();
+                    if show_overlay_crosshair(hwnd, state.current_x, state.current_y) {
+                        check_capture_exclusion(hwnd, &mut state);
                     }
-                    if show_overlay_rect(hwnd, state.visual_rect())
-                        && !SHOWN_ONCE.replace(true)
-                        && !verify_capture_exclusion(hwnd)
-                    {
-                        unsafe {
-                            ShowWindow(hwnd, SW_HIDE);
-                        }
-                        state.phase = SelectionPhase::ProtectionFailed;
-                        SELECTION_STATE.set(state);
-                        unsafe {
-                            PostQuitMessage(0);
-                        }
+                }
+                SelectionPhase::HoldingTrigger => {
+                    sync_scroll_worker(state);
+                    let rect = state.visual_rect();
+                    let has_rect = rect.width() >= 2 && rect.height() >= 2;
+                    let shown = if has_rect {
+                        show_overlay_rect(hwnd, rect)
+                    } else {
+                        show_overlay_crosshair(hwnd, state.current_x, state.current_y)
+                    };
+                    if shown {
+                        check_capture_exclusion(hwnd, &mut state);
+                    }
+                }
+                SelectionPhase::Dragging => {
+                    sync_scroll_worker(state);
+                    if show_overlay_rect(hwnd, state.visual_rect()) {
+                        check_capture_exclusion(hwnd, &mut state);
                     }
                 }
                 SelectionPhase::Cancelling => {
+                    pause_scroll_worker();
+                    unsafe { ShowWindow(hwnd, SW_HIDE) };
+                    if !CANCEL_TIMER_ARMED.replace(true) {
+                        unsafe { SetTimer(hwnd, TIMER_CANCEL_RELEASE_ID, CANCEL_RELEASE_MS, None) };
+                    }
+                }
+                _ => {
+                    pause_scroll_worker();
                     unsafe {
                         ShowWindow(hwnd, SW_HIDE);
                     }
-                    if !CANCEL_TIMER_ARMED.replace(true) {
-                        unsafe {
-                            SetTimer(hwnd, TIMER_CANCEL_RELEASE_ID, CANCEL_RELEASE_MS, None);
-                        }
-                    }
                 }
-                SelectionPhase::Selected
-                | SelectionPhase::Cancelled
-                | SelectionPhase::TimedOut
-                | SelectionPhase::ProtectionFailed => unsafe {
-                    ShowWindow(hwnd, SW_HIDE);
-                },
-                SelectionPhase::Armed => {}
             }
             0
         }
+        WM_REGION_SCROLL_SYNC => {
+            apply_worker_scroll_update(hwnd);
+            0
+        }
         WM_REGION_FINISH => {
-            unsafe {
-                ShowWindow(hwnd, SW_HIDE);
-                PostQuitMessage(0);
-            }
+            hide_and_quit(hwnd);
             0
         }
         WM_TIMER => {
             let mut state = SELECTION_STATE.get();
-            if wparam == TIMER_SCROLL_SAMPLE_ID {
-                if state.phase == SelectionPhase::Dragging && state.scrolled {
-                    sample_scroll_step(hwnd, &mut state);
-                }
-            } else if wparam == TIMER_SCROLL_SETTLE_ID {
-                unsafe {
-                    KillTimer(hwnd, TIMER_SCROLL_SETTLE_ID);
-                    KillTimer(hwnd, TIMER_SCROLL_SAMPLE_ID);
-                }
-                SCROLL_SAMPLE_ARMED.set(false);
-                if state.phase == SelectionPhase::Dragging && state.scrolled {
-                    sample_scroll_step(hwnd, &mut state);
-                }
-            } else if wparam == TIMER_CANCEL_RELEASE_ID {
-                unsafe {
-                    KillTimer(hwnd, TIMER_CANCEL_RELEASE_ID);
-                }
-                CANCEL_TIMER_ARMED.set(false);
-                if state.on_cancel_release_timeout() {
-                    SELECTION_STATE.set(state);
+            match wparam {
+                TIMER_CANCEL_RELEASE_ID => {
                     unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
-                        PostQuitMessage(0);
+                        KillTimer(hwnd, TIMER_CANCEL_RELEASE_ID);
+                    }
+                    CANCEL_TIMER_ARMED.set(false);
+                    if state.on_cancel_release_timeout() {
+                        SELECTION_STATE.set(state);
+                        hide_and_quit(hwnd);
                     }
                 }
-            } else if wparam == TIMER_DEADLINE_ID {
-                unsafe {
-                    KillTimer(hwnd, TIMER_DEADLINE_ID);
-                }
-                if state.on_deadline_timeout() {
-                    SELECTION_STATE.set(state);
+                TIMER_DEADLINE_ID => {
                     unsafe {
-                        ShowWindow(hwnd, SW_HIDE);
-                        PostQuitMessage(0);
+                        KillTimer(hwnd, TIMER_DEADLINE_ID);
+                    }
+                    if state.on_deadline_timeout() {
+                        SELECTION_STATE.set(state);
+                        hide_and_quit(hwnd);
                     }
                 }
+                _ => {}
             }
             0
         }
@@ -348,43 +347,55 @@ unsafe extern "system" fn overlay_wnd_proc(
     }
 }
 
-fn virtual_screen_bounds() -> RegionRect {
-    let left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-    let top = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-    let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(0);
-    let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(0);
-    RegionRect {
-        left,
-        top,
-        right: left.saturating_add(width),
-        bottom: top.saturating_add(height),
+fn run_selection_session(
+    trigger_guard: Option<PendingHandoffGuard>,
+) -> Result<Option<(SelectionState, Option<RegionScrollCanvas>)>, String> {
+    if super::automation_suspended() {
+        return Err("Area selection is disabled during restricted mode.".into());
     }
-}
-
-fn run_selection_session() -> Result<Option<(SelectionState, Option<RegionScrollCanvas>)>, String> {
     let overlay = RegionOverlay::create(overlay_wnd_proc)?;
     let _scope = SessionScope::enter(overlay.hwnd);
+    let _session_active;
     let _mouse = HookGuard::install(WH_MOUSE_LL, mouse_hook_proc, overlay.instance)?;
     let _keyboard = HookGuard::install(WH_KEYBOARD_LL, keyboard_hook_proc, overlay.instance)?;
+    let initial_state = match trigger_guard {
+        Some(guard) => {
+            let (active, handoff) = guard.claim();
+            _session_active = active;
+            let Some(handoff) = handoff else {
+                return Ok(None);
+            };
+            SelectionState::from_mouse_trigger(handoff)
+        }
+        None => {
+            _session_active = begin_region_session();
+            let mut cursor: POINT = unsafe { std::mem::zeroed() };
+            let _ = unsafe { GetCursorPos(&mut cursor) };
+            SelectionState::armed_at(cursor.x, cursor.y)
+        }
+    };
+    SELECTION_STATE.set(initial_state);
+    if matches!(
+        initial_state.phase,
+        SelectionPhase::Selected | SelectionPhase::Cancelled
+    ) {
+        return Ok(
+            (initial_state.phase == SelectionPhase::Selected).then_some((initial_state, None))
+        );
+    }
+    let worker = RegionScrollWorker::start(overlay.hwnd, WM_REGION_SCROLL_SYNC);
+    if is_scroll_phase(initial_state.phase) {
+        worker.sync_selection(initial_state, i32::from(initial_state.last_wheel_delta));
+    }
+    SCROLL_WORKER.with(|slot| *slot.borrow_mut() = Some(worker));
     unsafe {
         SetTimer(overlay.hwnd, TIMER_DEADLINE_ID, SELECTION_DEADLINE_MS, None);
     }
-    let _deadline = TimerGuard {
-        hwnd: overlay.hwnd,
-        id: TIMER_DEADLINE_ID,
-    };
-    let _cancel_timer = TimerGuard {
-        hwnd: overlay.hwnd,
-        id: TIMER_CANCEL_RELEASE_ID,
-    };
-    let _scroll_sample = TimerGuard {
-        hwnd: overlay.hwnd,
-        id: TIMER_SCROLL_SAMPLE_ID,
-    };
-    let _scroll_settle = TimerGuard {
-        hwnd: overlay.hwnd,
-        id: TIMER_SCROLL_SETTLE_ID,
-    };
+    let _timers = SessionTimers(overlay.hwnd);
+    SYNC_QUEUED.set(true);
+    unsafe {
+        PostMessageW(overlay.hwnd, WM_REGION_SYNC, 0, 0);
+    }
 
     let mut message: MSG = unsafe { std::mem::zeroed() };
     while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
@@ -394,17 +405,14 @@ fn run_selection_session() -> Result<Option<(SelectionState, Option<RegionScroll
         }
     }
 
-    let final_state = SELECTION_STATE.get();
-    let scroll_canvas = SCROLL_CANVAS.with(|slot| slot.borrow_mut().take());
     overlay.hide();
-    drop(_scroll_settle);
-    drop(_scroll_sample);
-    drop(_cancel_timer);
-    drop(_deadline);
-    drop(_keyboard);
-    drop(_mouse);
-    drop(_scope);
-    drop(overlay);
+    let mut final_state = SELECTION_STATE.get();
+    let (scroll_canvas, worker_scrolled) = SCROLL_WORKER
+        .with(|slot| slot.borrow_mut().take())
+        .map_or((None, false), RegionScrollWorker::finish);
+    if worker_scrolled {
+        final_state.scrolled = true;
+    }
 
     match final_state.phase {
         SelectionPhase::Selected => Ok(Some((final_state, scroll_canvas))),
@@ -420,29 +428,11 @@ fn run_selection_session() -> Result<Option<(SelectionState, Option<RegionScroll
 }
 
 pub(super) fn capture_region() -> Result<CapturedImageOutcome, String> {
-    let Some((final_state, scroll_canvas)) = run_selection_session()? else {
-        return Ok(CapturedImageOutcome::Cancelled);
-    };
-    let _ = unsafe { DwmFlush() };
-    if final_state.scrolled
-        && let Some(mut canvas) = scroll_canvas
-    {
-        if let Ok(final_frame) = capture_monitor_frame(canvas.monitor()) {
-            canvas.push_frame(final_frame, final_state.last_wheel_delta);
-        }
-        if let Some(cropped) = canvas.crop_selection(
-            final_state.start_x,
-            final_state.start_y,
-            final_state.current_x,
-            final_state.current_y,
-        ) {
-            return write_png_capture(&cropped).map(CapturedImageOutcome::Captured);
-        }
-    }
-    let clamped = final_state.current_rect().clamp_to(virtual_screen_bounds());
-    if !clamped.meets_minimum() {
-        return Ok(CapturedImageOutcome::Cancelled);
-    }
-    capture_screen_rect(clamped.left, clamped.top, clamped.width(), clamped.height())
-        .map(CapturedImageOutcome::Captured)
+    finalize_region_capture(run_selection_session(None)?)
+}
+
+pub(super) fn capture_region_from_mouse_trigger(
+    guard: PendingHandoffGuard,
+) -> Result<CapturedImageOutcome, String> {
+    finalize_region_capture(run_selection_session(Some(guard))?)
 }

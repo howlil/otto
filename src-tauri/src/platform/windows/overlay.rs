@@ -1,12 +1,13 @@
 use std::io;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::WebviewWindow;
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, LPARAM, LRESULT, SetLastError, WPARAM},
     Graphics::Dwm::{
         DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED, DWMWA_BORDER_COLOR,
-        DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        DWMWA_COLOR_NONE, DWMWA_EXCLUDED_FROM_PEEK, DWMWA_NCRENDERING_POLICY,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
     },
     System::Threading::GetCurrentThreadId,
     UI::{
@@ -14,12 +15,13 @@ use windows_sys::Win32::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
             GWL_EXSTYLE, GWL_STYLE, GetWindowDisplayAffinity, GetWindowLongPtrW,
-            GetWindowTextLengthW, GetWindowThreadProcessId, STYLESTRUCT, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity,
-            SetWindowLongPtrW, SetWindowPos, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY,
-            WM_NCPAINT, WM_STYLECHANGING, WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW,
-            WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW,
-            WS_EX_WINDOWEDGE, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+            GetWindowTextLengthW, GetWindowThreadProcessId, HWND_TOPMOST, IsWindowVisible,
+            STYLESTRUCT, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+            ShowWindow, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCPAINT, WM_STYLECHANGING,
+            WS_BORDER, WS_CAPTION, WS_DLGFRAME, WS_EX_APPWINDOW, WS_EX_CLIENTEDGE,
+            WS_EX_DLGMODALFRAME, WS_EX_STATICEDGE, WS_EX_TOOLWINDOW, WS_EX_WINDOWEDGE,
+            WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
         },
     },
 };
@@ -28,6 +30,7 @@ const EXCLUDE_FROM_CAPTURE: u32 = 0x11;
 const NO_CAPTURE_RESTRICTION: u32 = 0;
 const NONCLIENT_SUBCLASS_ID: usize = 0x4F54_544F;
 const EMPTY_WIDE: [u16; 1] = [0];
+static DESIRED_CAPTURE_PROTECTION: AtomicBool = AtomicBool::new(true);
 const NONCLIENT_FRAME_STYLE: u32 = WS_CAPTION
     | WS_BORDER
     | WS_DLGFRAME
@@ -176,6 +179,16 @@ fn disable_nonclient_rendering(hwnd: HWND) -> io::Result<()> {
         )
     };
 
+    let excluded_from_peek = 1i32;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_EXCLUDED_FROM_PEEK as u32,
+            (&raw const excluded_from_peek).cast(),
+            size_of::<i32>() as u32,
+        )
+    };
+
     let _ = unsafe { SetWindowTheme(hwnd, EMPTY_WIDE.as_ptr(), EMPTY_WIDE.as_ptr()) };
     Ok(())
 }
@@ -302,10 +315,21 @@ pub fn capture_protection_status(window: &WebviewWindow) -> io::Result<bool> {
     }
 }
 
+pub fn desired_capture_protection() -> bool {
+    DESIRED_CAPTURE_PROTECTION.load(Ordering::SeqCst)
+}
+
 pub fn set_capture_protection(window: &WebviewWindow, enabled: bool) -> io::Result<bool> {
     let hwnd = window.hwnd().map_err(io::Error::other)?.0 as _;
     set_affinity(hwnd, enabled)?;
-    capture_protection_status(window)
+    let observed = capture_protection_status(window)?;
+    DESIRED_CAPTURE_PROTECTION.store(observed, Ordering::SeqCst);
+    Ok(observed)
+}
+
+pub fn ensure_capture_protection(window: &WebviewWindow) -> io::Result<bool> {
+    let desired = desired_capture_protection();
+    set_capture_protection(window, desired)
 }
 
 fn clear_picker_title(window: &WebviewWindow, hwnd: HWND) -> io::Result<()> {
@@ -355,6 +379,40 @@ pub fn configure(window: &WebviewWindow) -> io::Result<()> {
     } else {
         Err(io::Error::other(failures.join("; ")))
     }
+}
+
+pub fn hide_overlay_window(window: &WebviewWindow) -> io::Result<()> {
+    let hwnd = window.hwnd().map_err(io::Error::other)?.0 as HWND;
+    unsafe {
+        ShowWindow(hwnd, SW_HIDE);
+    }
+    Ok(())
+}
+
+pub fn show_overlay_window_no_activate(window: &WebviewWindow) -> io::Result<()> {
+    ensure_tool_style(window)?;
+    let hwnd = window.hwnd().map_err(io::Error::other)?.0 as HWND;
+    unsafe {
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+    ensure_tool_style(window)?;
+    let _ = ensure_capture_protection(window)?;
+    Ok(())
+}
+
+pub fn is_window_visible(window: &WebviewWindow) -> bool {
+    window
+        .hwnd()
+        .is_ok_and(|hwnd| unsafe { IsWindowVisible(hwnd.0 as HWND) != 0 })
 }
 
 #[cfg(test)]
@@ -611,6 +669,42 @@ mod tests {
             let window = create_window();
             apply_capture_exclusion(window.hwnd).unwrap();
             assert_eq!(read_affinity(window.hwnd).unwrap(), EXCLUDE_FROM_CAPTURE);
+        }
+
+        #[test]
+        fn hide_and_show_cycle_retains_capture_exclusion_and_tool_style() {
+            let window = create_tao_like_window();
+            apply_borderless_style(window.hwnd).unwrap();
+            apply_tool_style(window.hwnd).unwrap();
+            disable_nonclient_rendering(window.hwnd).unwrap();
+            install_nonclient_guard(window.hwnd).unwrap();
+            set_affinity(window.hwnd, true).unwrap();
+
+            unsafe {
+                ShowWindow(window.hwnd, SW_HIDE);
+                ShowWindow(window.hwnd, SW_SHOWNOACTIVATE);
+            }
+            apply_borderless_style(window.hwnd).unwrap();
+            apply_tool_style(window.hwnd).unwrap();
+            set_affinity(window.hwnd, true).unwrap();
+
+            assert_eq!(read_affinity(window.hwnd).unwrap(), EXCLUDE_FROM_CAPTURE);
+            assert!(is_borderless_window_style(
+                read_style_bits(window.hwnd, GWL_STYLE).unwrap()
+            ));
+            assert!(is_overlay_window_style(
+                read_style_bits(window.hwnd, GWL_EXSTYLE).unwrap()
+            ));
+            let excluded_from_peek = 1i32;
+            let peek_status = unsafe {
+                DwmSetWindowAttribute(
+                    window.hwnd,
+                    DWMWA_EXCLUDED_FROM_PEEK as u32,
+                    (&raw const excluded_from_peek).cast(),
+                    size_of::<i32>() as u32,
+                )
+            };
+            assert!(peek_status >= 0);
         }
 
         #[test]

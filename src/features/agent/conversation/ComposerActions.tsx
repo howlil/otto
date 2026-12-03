@@ -59,6 +59,7 @@ export function SubmitControl({
 export function ComposerActionRow({
   expanded,
   captureControl,
+  contextControl,
   modeControl,
   busy,
   stopping,
@@ -69,6 +70,7 @@ export function ComposerActionRow({
 }: {
   expanded: boolean;
   captureControl: ReactNode;
+  contextControl?: ReactNode;
   modeControl: ReactNode;
   busy: boolean;
   stopping: boolean;
@@ -85,9 +87,13 @@ export function ComposerActionRow({
         <div className="flex items-center gap-1">
           {captureControl}
           {modeControl}
+          {contextControl}
         </div>
       ) : (
-        modeControl
+        <>
+          {contextControl}
+          {modeControl}
+        </>
       )}
       <SubmitControl
         busy={busy}

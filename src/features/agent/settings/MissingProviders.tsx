@@ -1,6 +1,6 @@
 import { useState } from "react";
-import { Button, StatusMessage } from "../../../shared/ui";
 import type { AgentProviderDescriptor } from "../../../platform/tauri";
+import { Button, StatusMessage } from "../../../shared/ui";
 import { ProviderChoice } from "./ProviderChoice";
 
 export function MissingProviders({
@@ -13,7 +13,7 @@ export function MissingProviders({
   const [open, setOpen] = useState(false);
   if (providers.length === 0) return null;
   return (
-    <div className="mt-2">
+    <div className="mt-2.5">
       <Button
         variant="quiet"
         size="xs"
@@ -22,7 +22,7 @@ export function MissingProviders({
         aria-expanded={open}
         onClick={() => setOpen((current) => !current)}
       >
-        {`Not installed (${providers.length})`}
+        {`More supported engines (${providers.length})`}
       </Button>
       {open && (
         <>
@@ -44,7 +44,7 @@ export function MissingProviders({
             className="mt-2 text-otto-text-tertiary"
             action={{ label: "Refresh", onClick: onRetry }}
           >
-            Install the engine on this PC, then press Refresh so Otto can find it.
+            Install any supported tool on this PC, then press Refresh.
           </StatusMessage>
         </>
       )}

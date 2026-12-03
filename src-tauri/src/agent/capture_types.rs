@@ -1,11 +1,8 @@
-use std::path::PathBuf;
 #[cfg(windows)]
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::time::Duration;
+use std::{path::PathBuf, sync::Arc};
 #[cfg(windows)]
 use tokio::time::timeout;
 
@@ -85,20 +82,23 @@ where
     }
 }
 
-pub struct CapturedImage(PathBuf);
+struct CapturedImageFile(PathBuf);
 
-impl CapturedImage {
-    pub fn new(path: PathBuf) -> Self {
-        Self(path)
-    }
-
-    pub fn path(&self) -> &std::path::Path {
-        &self.0
+impl Drop for CapturedImageFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
-impl Drop for CapturedImage {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+#[derive(Clone)]
+pub struct CapturedImage(Arc<CapturedImageFile>);
+
+impl CapturedImage {
+    pub fn new(path: PathBuf) -> Self {
+        Self(Arc::new(CapturedImageFile(path)))
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.0.0
     }
 }

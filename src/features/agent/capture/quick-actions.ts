@@ -128,13 +128,20 @@ const IMAGE_QUICK_ACTIONS: CaptureQuickAction[] = [
 ];
 
 export function quickActionsForCapture(kind: StagedCaptureKind): CaptureQuickAction[] {
-  return kind === "selectedText" ? TEXT_QUICK_ACTIONS : IMAGE_QUICK_ACTIONS;
+  return kind === "image" ? IMAGE_QUICK_ACTIONS : TEXT_QUICK_ACTIONS;
 }
 
 export function defaultPromptForStagedCapture(staged: StagedCapture): string {
-  return staged.kind === "selectedText"
-    ? "Explain and answer the clearest question or task in the selected text."
-    : "Explain what is shown in this image and help me understand or solve any question in it.";
+  if (staged.kind === "image") {
+    return "Explain what is shown in this image and help me understand or solve any question in it.";
+  }
+  if (staged.kind === "quote") {
+    return "Explain this quoted excerpt and clarify any key points or implications.";
+  }
+  if (staged.kind === "history") {
+    return "Summarize the key takeaways from this referenced conversation so we can build on it.";
+  }
+  return "Explain and answer the clearest question or task in the selected text.";
 }
 
 const MAX_PASTED_IMAGE_BYTES = 24 * 1024 * 1024;

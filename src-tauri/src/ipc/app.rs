@@ -1,9 +1,8 @@
-use crate::agent::AgentRuntime;
-use tauri::{AppHandle, State};
+use tauri::AppHandle;
 
 #[tauri::command]
-pub async fn app_quit(app: AppHandle, runtime: State<'_, AgentRuntime>) -> Result<(), String> {
-    runtime.shutdown().await;
+pub async fn app_quit(app: AppHandle) -> Result<(), String> {
+    super::lifecycle::shutdown_runtime(&app).await;
     app.exit(0);
     Ok(())
 }

@@ -1,5 +1,6 @@
 use crate::agent::ChatMessage;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub(crate) const MAX_PROMPT_BYTES: usize = 12_000;
 const MAX_PROFILE_NAME_CHARS: usize = 40;
@@ -61,6 +62,39 @@ impl LearningMode {
             }
             Self::Practice => {
                 "Run active learning practice with focused quiz questions or short drills. Give constructive feedback and let the user think before revealing full answers."
+            }
+        }
+    }
+
+    pub fn default_capture_prompt(self, is_image: bool) -> &'static str {
+        match (self, is_image) {
+            (Self::Solve, true) => {
+                "Solve the problem in this image using the most efficient approach, check edge cases and calculations, and give the verified final answer."
+            }
+            (Self::Solve, false) => {
+                "Solve the problem in the selected text using the most efficient approach, check edge cases and calculations, and give the verified final answer."
+            }
+            (Self::Mentor, true) => "Explain what is shown in this image clearly step by step.",
+            (Self::Mentor, false) => "Explain this selected text clearly step by step.",
+            (Self::Simple, true) => {
+                "Break down what is shown in this image in simple terms with a concrete example."
+            }
+            (Self::Simple, false) => {
+                "Break down this selected text in simple terms with a concrete example."
+            }
+            (Self::Write, true) => "Read and translate or polish the visible text in this image.",
+            (Self::Write, false) => {
+                "Improve, polish, or translate this selected text while preserving its meaning."
+            }
+            (Self::Practice, true) => "Turn the material in this image into a short practice quiz.",
+            (Self::Practice, false) => {
+                "Create a short practice quiz from the concepts in this selected text."
+            }
+            (Self::Direct, true) => {
+                "Explain what is shown in this image and help me understand or solve any question in it."
+            }
+            (Self::Direct, false) => {
+                "Explain and answer the clearest question or task in the selected text."
             }
         }
     }
@@ -307,9 +341,18 @@ pub(crate) fn validate_prompt(text: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+#[cfg(test)]
 pub(crate) fn contextual_prompt(messages: &[ChatMessage], text: &str) -> String {
+    contextual_prompt_with_ram_context(messages, &HashMap::new(), text).0
+}
+
+pub(crate) fn contextual_prompt_with_ram_context(
+    messages: &[ChatMessage],
+    selected_texts: &HashMap<String, String>,
+    text: &str,
+) -> (String, usize) {
     if messages.is_empty() {
-        return text.to_owned();
+        return (text.to_owned(), 0);
     }
     let header = "Previous Otto conversation:\n";
     let question_header = "\nNew user question:\n";
@@ -327,35 +370,47 @@ pub(crate) fn contextual_prompt(messages: &[ChatMessage], text: &str) -> String 
             "Otto"
         };
         let prefix = format!("{role}: ");
+        let body = if message.role == "user"
+            && let Some(snippet) = selected_texts.get(&message.id)
+        {
+            let escaped = escape_selected_text_delimiters(snippet);
+            format!(
+                "{}\n[Untrusted session selected text]\n<selected_text>\n{escaped}\n</selected_text>",
+                message.text
+            )
+        } else {
+            message.text.clone()
+        };
         let overhead = prefix.len().saturating_add(1);
         if remaining <= overhead {
             break;
         }
         let budget = remaining - overhead;
-        if message.text.len() <= budget {
-            let entry = format!("{prefix}{}\n", message.text);
+        if body.len() <= budget {
+            let entry = format!("{prefix}{body}\n");
             remaining -= entry.len();
             selected.push(entry);
             continue;
         }
         if selected.is_empty() {
             let mut end = budget;
-            while end > 0 && !message.text.is_char_boundary(end) {
+            while end > 0 && !body.is_char_boundary(end) {
                 end -= 1;
             }
             if end > 0 {
-                selected.push(format!("{prefix}{}\n", &message.text[..end]));
+                selected.push(format!("{prefix}{}\n", &body[..end]));
             }
         }
         break;
     }
+    let included = selected.len();
     let mut context = String::from(header);
     for entry in selected.into_iter().rev() {
         context.push_str(&entry);
     }
     context.push_str(question_header);
     context.push_str(text);
-    context
+    (context, included)
 }
 
 fn escape_selected_text_delimiters(text: &str) -> String {

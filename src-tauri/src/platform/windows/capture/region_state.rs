@@ -1,5 +1,6 @@
+use super::mouse_trigger::{PendingTriggerHandoff, TriggerButton};
 use windows_sys::Win32::UI::{
-    Input::KeyboardAndMouse::VK_ESCAPE,
+    Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_NEXT, VK_PRIOR, VK_SPACE, VK_UP},
     WindowsAndMessaging::{
         WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
         WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -53,6 +54,7 @@ impl RegionRect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SelectionPhase {
     Armed,
+    HoldingTrigger,
     Dragging,
     Cancelling,
     Selected,
@@ -69,11 +71,19 @@ pub(super) struct SelectionAction {
 }
 
 impl SelectionAction {
-    pub(super) const PASS: Self = Self {
-        swallow: false,
-        sync: false,
-        finish: false,
-    };
+    pub(super) const PASS: Self = Self::new(false, false, false);
+    const SYNC: Self = Self::new(false, true, false);
+    const SWALLOW: Self = Self::new(true, false, false);
+    const SWALLOW_SYNC: Self = Self::new(true, true, false);
+    const SWALLOW_FINISH: Self = Self::new(true, true, true);
+
+    const fn new(swallow: bool, sync: bool, finish: bool) -> Self {
+        Self {
+            swallow,
+            sync,
+            finish,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +97,8 @@ pub(super) struct SelectionState {
     pub(super) scrolled: bool,
     pub(super) wheel_ticks: u32,
     pub(super) last_wheel_delta: i16,
+    pub(super) trigger_button: Option<TriggerButton>,
+    pub(super) hold_trigger: bool,
     pub(super) hold_left: bool,
     pub(super) hold_right: bool,
     pub(super) hold_escape: bool,
@@ -94,19 +106,76 @@ pub(super) struct SelectionState {
 
 impl SelectionState {
     pub(super) const fn new() -> Self {
+        Self::armed_at(0, 0)
+    }
+
+    pub(super) const fn armed_at(x: i32, y: i32) -> Self {
         Self {
             phase: SelectionPhase::Armed,
-            start_x: 0,
-            start_y: 0,
-            visual_start_y: 0,
-            current_x: 0,
-            current_y: 0,
+            start_x: x,
+            start_y: y,
+            visual_start_y: y,
+            current_x: x,
+            current_y: y,
             scrolled: false,
             wheel_ticks: 0,
             last_wheel_delta: 0,
+            trigger_button: None,
+            hold_trigger: false,
             hold_left: false,
             hold_right: false,
             hold_escape: false,
+        }
+    }
+
+    pub(super) fn from_mouse_trigger(handoff: PendingTriggerHandoff) -> Self {
+        let base = Self {
+            start_x: handoff.start_x,
+            start_y: handoff.start_y,
+            visual_start_y: handoff.start_y,
+            current_x: handoff.current_x,
+            current_y: handoff.current_y,
+            ..Self::new()
+        };
+        if handoff.cancelled_early {
+            let hold_trigger = !handoff.released_early;
+            let hold_right = handoff.right_held_early;
+            return Self {
+                phase: if hold_trigger || hold_right {
+                    SelectionPhase::Cancelling
+                } else {
+                    SelectionPhase::Cancelled
+                },
+                trigger_button: hold_trigger.then_some(handoff.button),
+                hold_trigger,
+                hold_right,
+                ..base
+            };
+        }
+        if handoff.released_early {
+            let rect = RegionRect::from_points(
+                handoff.start_x,
+                handoff.start_y,
+                handoff.current_x,
+                handoff.current_y,
+            );
+            return if handoff.moved_before_release && rect.meets_minimum() {
+                Self {
+                    phase: SelectionPhase::Selected,
+                    ..base
+                }
+            } else {
+                Self::armed_at(handoff.current_x, handoff.current_y)
+            };
+        }
+        Self {
+            phase: SelectionPhase::HoldingTrigger,
+            scrolled: handoff.scrolled_early,
+            wheel_ticks: handoff.wheel_ticks_early,
+            last_wheel_delta: handoff.last_wheel_delta_early,
+            trigger_button: Some(handoff.button),
+            hold_trigger: true,
+            ..base
         }
     }
 
@@ -124,7 +193,9 @@ impl SelectionState {
     }
 
     pub(super) const fn meets_selection_minimum(self) -> bool {
-        self.current_rect().meets_minimum() || self.visual_rect().meets_minimum()
+        self.current_rect().meets_minimum()
+            || self.visual_rect().meets_minimum()
+            || (self.scrolled && self.current_rect().width() >= MIN_REGION_EDGE)
     }
 
     pub(super) fn update_scroll_anchor(&mut self, visual_start_y: i32) -> bool {
@@ -137,7 +208,20 @@ impl SelectionState {
     }
 
     const fn has_held_inputs(self) -> bool {
-        self.hold_left || self.hold_right || self.hold_escape
+        self.hold_trigger || self.hold_left || self.hold_right || self.hold_escape
+    }
+
+    fn finish_cancel_if_released(&mut self) -> SelectionAction {
+        let finish = !self.has_held_inputs();
+        if finish {
+            self.phase = SelectionPhase::Cancelled;
+        }
+        SelectionAction::new(true, false, finish)
+    }
+
+    fn enter_cancelling(&mut self) -> SelectionAction {
+        self.phase = SelectionPhase::Cancelling;
+        SelectionAction::SWALLOW_SYNC
     }
 
     #[cfg(test)]
@@ -152,50 +236,79 @@ impl SelectionState {
         y: i32,
         mouse_data: u32,
     ) -> SelectionAction {
+        if self
+            .trigger_button
+            .is_some_and(|button| button.matches_up(message, mouse_data))
+        {
+            match self.phase {
+                SelectionPhase::HoldingTrigger if self.hold_trigger => {
+                    self.hold_trigger = false;
+                    self.trigger_button = None;
+                    self.current_x = x;
+                    self.current_y = y;
+                    if self.meets_selection_minimum() || self.scrolled {
+                        self.phase = SelectionPhase::Selected;
+                        return SelectionAction::SWALLOW_FINISH;
+                    }
+                    *self = Self::armed_at(x, y);
+                    return SelectionAction::SWALLOW_SYNC;
+                }
+                SelectionPhase::Cancelling if self.hold_trigger => {
+                    self.hold_trigger = false;
+                    self.trigger_button = None;
+                    return self.finish_cancel_if_released();
+                }
+                _ => {}
+            }
+        }
+        if self
+            .trigger_button
+            .is_some_and(|button| button.matches_down(message, mouse_data))
+            && matches!(
+                self.phase,
+                SelectionPhase::HoldingTrigger | SelectionPhase::Cancelling
+            )
+        {
+            self.hold_trigger = true;
+            return SelectionAction::SWALLOW;
+        }
         match message {
             WM_LBUTTONDOWN => match self.phase {
                 SelectionPhase::Armed => {
-                    self.phase = SelectionPhase::Dragging;
-                    self.start_x = x;
-                    self.start_y = y;
-                    self.visual_start_y = y;
-                    self.current_x = x;
-                    self.current_y = y;
-                    self.scrolled = false;
-                    self.wheel_ticks = 0;
-                    self.last_wheel_delta = 0;
-                    self.hold_left = true;
-                    SelectionAction {
-                        swallow: true,
-                        sync: true,
-                        finish: false,
-                    }
+                    *self = Self {
+                        phase: SelectionPhase::Dragging,
+                        hold_left: true,
+                        ..Self::armed_at(x, y)
+                    };
+                    SelectionAction::SWALLOW_SYNC
                 }
-                SelectionPhase::Dragging | SelectionPhase::Cancelling => {
+                SelectionPhase::HoldingTrigger
+                | SelectionPhase::Dragging
+                | SelectionPhase::Cancelling => {
                     self.hold_left = true;
-                    SelectionAction {
-                        swallow: true,
-                        sync: false,
-                        finish: false,
-                    }
+                    SelectionAction::SWALLOW
                 }
                 _ => SelectionAction::PASS,
             },
             WM_MOUSEMOVE => {
-                if self.phase == SelectionPhase::Dragging {
+                if matches!(
+                    self.phase,
+                    SelectionPhase::Armed
+                        | SelectionPhase::HoldingTrigger
+                        | SelectionPhase::Dragging
+                ) {
                     self.current_x = x;
                     self.current_y = y;
-                    SelectionAction {
-                        swallow: false,
-                        sync: true,
-                        finish: false,
-                    }
+                    SelectionAction::SYNC
                 } else {
                     SelectionAction::PASS
                 }
             }
             WM_MOUSEWHEEL => {
-                if self.phase == SelectionPhase::Dragging {
+                if matches!(
+                    self.phase,
+                    SelectionPhase::HoldingTrigger | SelectionPhase::Dragging
+                ) {
                     self.current_x = x;
                     self.current_y = y;
                     self.scrolled = true;
@@ -204,16 +317,16 @@ impl SelectionState {
                     if delta != 0 {
                         self.last_wheel_delta = delta;
                     }
-                    SelectionAction {
-                        swallow: false,
-                        sync: true,
-                        finish: false,
-                    }
+                    SelectionAction::SYNC
                 } else {
                     SelectionAction::PASS
                 }
             }
             WM_LBUTTONUP => match self.phase {
+                SelectionPhase::HoldingTrigger if self.hold_left => {
+                    self.hold_left = false;
+                    SelectionAction::SWALLOW
+                }
                 SelectionPhase::Dragging if self.hold_left => {
                     self.hold_left = false;
                     self.current_x = x;
@@ -223,106 +336,70 @@ impl SelectionState {
                     } else {
                         SelectionPhase::Cancelled
                     };
-                    SelectionAction {
-                        swallow: true,
-                        sync: true,
-                        finish: true,
-                    }
+                    SelectionAction::SWALLOW_FINISH
                 }
                 SelectionPhase::Cancelling if self.hold_left => {
                     self.hold_left = false;
-                    let finish = !self.has_held_inputs();
-                    if finish {
-                        self.phase = SelectionPhase::Cancelled;
-                    }
-                    SelectionAction {
-                        swallow: true,
-                        sync: false,
-                        finish,
-                    }
+                    self.finish_cancel_if_released()
                 }
                 _ => SelectionAction::PASS,
             },
             WM_RBUTTONDOWN => match self.phase {
-                SelectionPhase::Armed | SelectionPhase::Dragging => {
+                SelectionPhase::Armed
+                | SelectionPhase::HoldingTrigger
+                | SelectionPhase::Dragging => {
                     self.hold_right = true;
-                    self.phase = SelectionPhase::Cancelling;
-                    SelectionAction {
-                        swallow: true,
-                        sync: true,
-                        finish: false,
-                    }
+                    self.enter_cancelling()
                 }
                 SelectionPhase::Cancelling => {
                     self.hold_right = true;
-                    SelectionAction {
-                        swallow: true,
-                        sync: false,
-                        finish: false,
-                    }
+                    SelectionAction::SWALLOW
                 }
                 _ => SelectionAction::PASS,
             },
-            WM_RBUTTONUP => {
-                if self.phase == SelectionPhase::Cancelling && self.hold_right {
-                    self.hold_right = false;
-                    let finish = !self.has_held_inputs();
-                    if finish {
-                        self.phase = SelectionPhase::Cancelled;
-                    }
-                    SelectionAction {
-                        swallow: true,
-                        sync: false,
-                        finish,
-                    }
-                } else {
-                    SelectionAction::PASS
-                }
+            WM_RBUTTONUP if self.phase == SelectionPhase::Cancelling && self.hold_right => {
+                self.hold_right = false;
+                self.finish_cancel_if_released()
             }
             _ => SelectionAction::PASS,
         }
     }
 
     pub(super) fn on_key(&mut self, message: u32, vk_code: u32) -> SelectionAction {
+        if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN)
+            && matches!(
+                self.phase,
+                SelectionPhase::HoldingTrigger | SelectionPhase::Dragging
+            )
+            && let Some(delta) = scroll_key_delta(vk_code)
+        {
+            self.scrolled = true;
+            self.wheel_ticks = self.wheel_ticks.wrapping_add(1);
+            self.last_wheel_delta = delta;
+            return SelectionAction::SYNC;
+        }
         if vk_code != VK_ESCAPE as u32 {
             return SelectionAction::PASS;
         }
         match message {
             WM_KEYDOWN | WM_SYSKEYDOWN => match self.phase {
-                SelectionPhase::Armed | SelectionPhase::Dragging => {
+                SelectionPhase::Armed
+                | SelectionPhase::HoldingTrigger
+                | SelectionPhase::Dragging => {
                     self.hold_escape = true;
-                    self.phase = SelectionPhase::Cancelling;
-                    SelectionAction {
-                        swallow: true,
-                        sync: true,
-                        finish: false,
-                    }
+                    self.enter_cancelling()
                 }
                 SelectionPhase::Cancelling => {
                     self.hold_escape = true;
-                    SelectionAction {
-                        swallow: true,
-                        sync: false,
-                        finish: false,
-                    }
+                    SelectionAction::SWALLOW
                 }
                 _ => SelectionAction::PASS,
             },
-            WM_KEYUP | WM_SYSKEYUP => {
-                if self.phase == SelectionPhase::Cancelling && self.hold_escape {
-                    self.hold_escape = false;
-                    let finish = !self.has_held_inputs();
-                    if finish {
-                        self.phase = SelectionPhase::Cancelled;
-                    }
-                    SelectionAction {
-                        swallow: true,
-                        sync: false,
-                        finish,
-                    }
-                } else {
-                    SelectionAction::PASS
-                }
+            WM_KEYUP | WM_SYSKEYUP
+                if self.phase == SelectionPhase::Cancelling && self.hold_escape =>
+            {
+                self.hold_escape = false;
+                self.finish_cancel_if_released()
             }
             _ => SelectionAction::PASS,
         }
@@ -340,13 +417,26 @@ impl SelectionState {
     pub(super) fn on_deadline_timeout(&mut self) -> bool {
         if matches!(
             self.phase,
-            SelectionPhase::Armed | SelectionPhase::Dragging | SelectionPhase::Cancelling
+            SelectionPhase::Armed
+                | SelectionPhase::HoldingTrigger
+                | SelectionPhase::Dragging
+                | SelectionPhase::Cancelling
         ) {
             self.phase = SelectionPhase::TimedOut;
             true
         } else {
             false
         }
+    }
+}
+
+fn scroll_key_delta(vk_code: u32) -> Option<i16> {
+    if vk_code == VK_DOWN as u32 || vk_code == VK_NEXT as u32 || vk_code == VK_SPACE as u32 {
+        Some(-120)
+    } else if vk_code == VK_UP as u32 || vk_code == VK_PRIOR as u32 {
+        Some(120)
+    } else {
+        None
     }
 }
 
@@ -452,6 +542,28 @@ mod tests {
     }
 
     #[test]
+    fn scroll_keys_during_drag_pass_through_and_record_scroll_direction() {
+        let mut state = SelectionState::armed_at(100, 200);
+        assert_eq!(
+            state.on_key(WM_KEYDOWN, VK_DOWN as u32),
+            SelectionAction::PASS
+        );
+        assert!(!state.scrolled);
+
+        assert!(state.on_mouse(WM_LBUTTONDOWN, 100, 200).swallow);
+        let down = state.on_key(WM_KEYDOWN, VK_NEXT as u32);
+        assert!(!down.swallow && down.sync && !down.finish);
+        assert!(state.scrolled);
+        assert_eq!(state.wheel_ticks, 1);
+        assert_eq!(state.last_wheel_delta, -120);
+
+        let up = state.on_key(WM_KEYDOWN, VK_UP as u32);
+        assert!(!up.swallow && up.sync && !up.finish);
+        assert_eq!(state.wheel_ticks, 2);
+        assert_eq!(state.last_wheel_delta, 120);
+    }
+
+    #[test]
     fn right_click_and_escape_swallow_both_down_and_up_including_held_drag() {
         let mut right = SelectionState::new();
         assert!(right.on_mouse(WM_LBUTTONDOWN, 20, 20).swallow);
@@ -472,5 +584,158 @@ mod tests {
         let eup = esc.on_key(WM_KEYUP, VK_ESCAPE as u32);
         assert!(eup.swallow && eup.finish);
         assert_eq!(esc.phase, SelectionPhase::Cancelled);
+    }
+
+    #[test]
+    fn armed_tracks_cursor_movement_for_crosshair_without_swallowing() {
+        let mut state = SelectionState::armed_at(10, 20);
+        let moved = state.on_mouse(WM_MOUSEMOVE, 140, 260);
+        assert!(!moved.swallow && moved.sync && !moved.finish);
+        assert_eq!(state.phase, SelectionPhase::Armed);
+        assert_eq!((state.current_x, state.current_y), (140, 260));
+    }
+
+    #[test]
+    fn holding_trigger_drag_selects_on_release_and_quick_tap_transitions_to_armed() {
+        use std::time::Instant;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_MBUTTONUP, WM_XBUTTONUP};
+
+        let held_handoff = PendingTriggerHandoff {
+            id: 1,
+            button: TriggerButton::Middle,
+            start_x: 100,
+            start_y: 120,
+            current_x: 100,
+            current_y: 120,
+            released_early: false,
+            moved_before_release: false,
+            cancelled_early: false,
+            right_held_early: false,
+            scrolled_early: false,
+            wheel_ticks_early: 0,
+            last_wheel_delta_early: 0,
+            started_at: Instant::now(),
+        };
+        let mut drag = SelectionState::from_mouse_trigger(held_handoff);
+        assert_eq!(drag.phase, SelectionPhase::HoldingTrigger);
+        let moved = drag.on_mouse(WM_MOUSEMOVE, 260, 280);
+        assert!(!moved.swallow && moved.sync && !moved.finish);
+        let up = drag.on_mouse(WM_MBUTTONUP, 260, 280);
+        assert!(up.swallow && up.sync && up.finish);
+        assert_eq!(drag.phase, SelectionPhase::Selected);
+        assert_eq!(
+            drag.current_rect(),
+            RegionRect {
+                left: 100,
+                top: 120,
+                right: 260,
+                bottom: 280,
+            }
+        );
+
+        let mut tap = SelectionState::from_mouse_trigger(PendingTriggerHandoff {
+            button: TriggerButton::XButton(1),
+            ..held_handoff
+        });
+        assert_eq!(tap.phase, SelectionPhase::HoldingTrigger);
+        let tap_up = tap.on_mouse_input(WM_XBUTTONUP, 102, 121, 1 << 16);
+        assert!(tap_up.swallow && tap_up.sync && !tap_up.finish);
+        assert_eq!(tap.phase, SelectionPhase::Armed);
+        assert_eq!((tap.current_x, tap.current_y), (102, 121));
+
+        assert!(tap.on_mouse(WM_LBUTTONDOWN, 300, 300).swallow);
+        assert_eq!(tap.phase, SelectionPhase::Dragging);
+        let finished = tap.on_mouse(WM_LBUTTONUP, 420, 440);
+        assert!(finished.swallow && finished.finish);
+        assert_eq!(tap.phase, SelectionPhase::Selected);
+    }
+
+    #[test]
+    fn holding_trigger_supports_scroll_drag_and_clean_cancel() {
+        use std::time::Instant;
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_MBUTTONUP;
+
+        let handoff = PendingTriggerHandoff {
+            id: 2,
+            button: TriggerButton::Middle,
+            start_x: 100,
+            start_y: 300,
+            current_x: 320,
+            current_y: 301,
+            released_early: false,
+            moved_before_release: true,
+            cancelled_early: false,
+            right_held_early: false,
+            scrolled_early: false,
+            wheel_ticks_early: 0,
+            last_wheel_delta_early: 0,
+            started_at: Instant::now(),
+        };
+        let mut scroll_state = SelectionState::from_mouse_trigger(handoff);
+        let wheel =
+            scroll_state.on_mouse_input(WM_MOUSEWHEEL, 320, 301, ((-120i16 as u16) as u32) << 16);
+        assert!(!wheel.swallow && wheel.sync && !wheel.finish);
+        assert!(scroll_state.scrolled);
+        let up = scroll_state.on_mouse(WM_MBUTTONUP, 320, 301);
+        assert!(up.swallow && up.finish);
+        assert_eq!(scroll_state.phase, SelectionPhase::Selected);
+
+        let mut cancel_state = SelectionState::from_mouse_trigger(handoff);
+        let rdown = cancel_state.on_mouse(WM_RBUTTONDOWN, 200, 200);
+        assert!(rdown.swallow && rdown.sync && !rdown.finish);
+        assert_eq!(cancel_state.phase, SelectionPhase::Cancelling);
+        let rup = cancel_state.on_mouse(WM_RBUTTONUP, 200, 200);
+        assert!(rup.swallow && !rup.finish);
+        let mup = cancel_state.on_mouse(WM_MBUTTONUP, 200, 200);
+        assert!(mup.swallow && mup.finish);
+        assert_eq!(cancel_state.phase, SelectionPhase::Cancelled);
+    }
+
+    #[test]
+    fn from_mouse_trigger_handles_early_release_drag_tap_and_cancel() {
+        use std::time::Instant;
+
+        let base = PendingTriggerHandoff {
+            id: 3,
+            button: TriggerButton::Left,
+            start_x: 50,
+            start_y: 50,
+            current_x: 50,
+            current_y: 50,
+            released_early: true,
+            moved_before_release: false,
+            cancelled_early: false,
+            right_held_early: false,
+            scrolled_early: false,
+            wheel_ticks_early: 0,
+            last_wheel_delta_early: 0,
+            started_at: Instant::now(),
+        };
+        let early_tap = SelectionState::from_mouse_trigger(base);
+        assert_eq!(early_tap.phase, SelectionPhase::Armed);
+
+        let early_drag = SelectionState::from_mouse_trigger(PendingTriggerHandoff {
+            current_x: 150,
+            current_y: 160,
+            moved_before_release: true,
+            ..base
+        });
+        assert_eq!(early_drag.phase, SelectionPhase::Selected);
+
+        let early_cancel_done = SelectionState::from_mouse_trigger(PendingTriggerHandoff {
+            cancelled_early: true,
+            ..base
+        });
+        assert_eq!(early_cancel_done.phase, SelectionPhase::Cancelled);
+
+        let early_cancel_holding = SelectionState::from_mouse_trigger(PendingTriggerHandoff {
+            released_early: false,
+            cancelled_early: true,
+            right_held_early: true,
+            ..base
+        });
+        assert_eq!(early_cancel_holding.phase, SelectionPhase::Cancelling);
+        assert!(early_cancel_holding.hold_trigger);
+        assert!(early_cancel_holding.hold_right);
     }
 }

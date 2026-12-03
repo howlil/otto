@@ -4,10 +4,13 @@ import {
   deleteAllAgentHistory,
   openAgentHistory,
   renameAgentHistory,
+  type AgentConversationDetail,
   type AgentSnapshot,
 } from "../../../platform/tauri/agent";
 import {
   exportAgentHistoryMarkdown,
+  peekAgentHistory,
+  pinAgentHistory,
   searchAgentHistory,
 } from "../../../platform/tauri/agent-controls";
 import { nativeAvailable } from "../../../platform/tauri/runtime";
@@ -16,13 +19,13 @@ import { AgentHistoryController, type HistoryList } from "./agent-history";
 function useHistoryExport(controller: RefObject<AgentHistoryController | null>) {
   const [exportedId, setExportedId] = useState<string | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
-  const exportTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (exportTimer.current) clearTimeout(exportTimer.current);
-    };
-  }, []);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
 
   const exportMarkdown = useCallback(
     async (id: string) => {
@@ -34,8 +37,8 @@ function useHistoryExport(controller: RefObject<AgentHistoryController | null>) 
       try {
         await navigator.clipboard.writeText(result.markdown);
         setExportedId(id);
-        if (exportTimer.current) clearTimeout(exportTimer.current);
-        exportTimer.current = setTimeout(() => setExportedId(null), 1800);
+        if (timer.current) clearTimeout(timer.current);
+        timer.current = setTimeout(() => setExportedId(null), 1800);
         return true;
       } catch {
         setExportError("Could not copy exported Markdown to the clipboard.");
@@ -44,7 +47,6 @@ function useHistoryExport(controller: RefObject<AgentHistoryController | null>) 
     },
     [controller],
   );
-
   const clearExportError = useCallback(() => setExportError(null), []);
   return { exportedId, exportError, exportMarkdown, clearExportError };
 }
@@ -55,7 +57,6 @@ function useHistorySearchSync(
   setServerFiltered: (filtered: boolean) => void,
 ) {
   const initialized = useRef(false);
-
   useEffect(() => {
     if (!nativeAvailable || !controller.current) return;
     if (!initialized.current) {
@@ -75,14 +76,48 @@ function useHistorySearchSync(
   }, [controller, query, setServerFiltered]);
 }
 
-export function useAgentHistory({ onOpened }: { onOpened: (snapshot: AgentSnapshot) => void }) {
+function useHistoryMutations(
+  controller: RefObject<AgentHistoryController | null>,
+  clearExportError: () => void,
+) {
+  const run = useCallback(
+    async (task: (owner: AgentHistoryController) => Promise<{ ok: boolean }>) => {
+      clearExportError();
+      const owner = controller.current;
+      return owner ? (await task(owner)).ok : false;
+    },
+    [clearExportError, controller],
+  );
+  const rename = useCallback((id: string, title: string) => run((o) => o.rename(id, title)), [run]);
+  const remove = useCallback((id: string) => run((o) => o.delete(id)), [run]);
+  const removeAll = useCallback(() => run((o) => o.deleteAll()), [run]);
+  const pin = useCallback((id: string, pinned: boolean) => run((o) => o.pin(id, pinned)), [run]);
+  const peek = useCallback(
+    async (id: string): Promise<AgentConversationDetail | null> => {
+      const result = await controller.current?.peek(id);
+      return result?.ok ? result.detail : null;
+    },
+    [controller],
+  );
+  return { rename, remove, removeAll, pin, peek };
+}
+
+export function useAgentHistory({
+  onOpened,
+}: {
+  onOpened: (snapshot: AgentSnapshot, searchQuery?: string) => void;
+}) {
   const [history, setHistory] = useState<HistoryList>({ items: [], loading: false, error: null });
   const [query, setQuery] = useState("");
+  const [lastQuery, setLastQuery] = useState("");
   const [serverFiltered, setServerFiltered] = useState(false);
   const controller = useRef<AgentHistoryController | null>(null);
+  const queryRef = useRef(query);
+  queryRef.current = query;
   const onOpenedRef = useRef(onOpened);
   onOpenedRef.current = onOpened;
   const exportState = useHistoryExport(controller);
+  const mutations = useHistoryMutations(controller, exportState.clearExportError);
   useHistorySearchSync(controller, query, setServerFiltered);
 
   useEffect(() => {
@@ -94,6 +129,8 @@ export function useAgentHistory({ onOpened }: { onOpened: (snapshot: AgentSnapsh
       delete: deleteAgentHistory,
       deleteAll: deleteAllAgentHistory,
       exportMarkdown: exportAgentHistoryMarkdown,
+      pin: pinAgentHistory,
+      peek: peekAgentHistory,
       publish: setHistory,
     });
     controller.current = owner;
@@ -116,46 +153,26 @@ export function useAgentHistory({ onOpened }: { onOpened: (snapshot: AgentSnapsh
       exportState.clearExportError();
       const result = await owner.open(id);
       if (result.state !== "ok" || controller.current !== owner) return false;
-      onOpenedRef.current(result.snapshot);
+      const trimmed = queryRef.current.trim();
+      setLastQuery(trimmed);
+      onOpenedRef.current(result.snapshot, trimmed || undefined);
       return true;
     },
     [exportState.clearExportError],
   );
 
-  const rename = useCallback(
-    async (id: string, title: string) => {
-      exportState.clearExportError();
-      return (await controller.current?.rename(id, title))?.ok ?? false;
-    },
-    [exportState.clearExportError],
-  );
-
-  const remove = useCallback(
-    async (id: string) => {
-      exportState.clearExportError();
-      return (await controller.current?.delete(id))?.ok ?? false;
-    },
-    [exportState.clearExportError],
-  );
-
-  const removeAll = useCallback(async () => {
-    exportState.clearExportError();
-    return (await controller.current?.deleteAll())?.ok ?? false;
-  }, [exportState.clearExportError]);
-
   return {
     conversations: history.items,
     query,
     setQuery,
+    lastQuery,
     serverFiltered,
     exportedId: exportState.exportedId,
     pending: history.loading,
     error: exportState.exportError ?? history.error,
     refresh,
     open,
-    rename,
-    remove,
-    removeAll,
+    ...mutations,
     exportMarkdown: exportState.exportMarkdown,
   };
 }

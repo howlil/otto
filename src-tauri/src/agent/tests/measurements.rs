@@ -73,6 +73,7 @@ pub fn measure_history() -> HistoryMeasurements {
                 created_at: 1,
                 updated_at: u64::try_from(conversation).unwrap_or(u64::MAX),
                 interrupted: false,
+                pinned: false,
             })
             .unwrap();
     }

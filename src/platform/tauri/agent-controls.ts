@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { toGuidancePayload } from "./agent-guidance";
 import type {
   AcceptedAgentRun,
+  AgentConversationDetail,
   AgentConversationSummary,
   AgentProvider,
   AgentProviderDescriptor,
@@ -19,6 +20,14 @@ export async function searchAgentHistory(query?: string): Promise<AgentConversat
 
 export async function exportAgentHistoryMarkdown(id: string): Promise<string> {
   return invoke<string>("agent_history_export_markdown", { conversationId: id });
+}
+
+export async function pinAgentHistory(id: string, pinned: boolean): Promise<void> {
+  return invoke("agent_history_pin", { conversationId: id, pinned });
+}
+
+export async function peekAgentHistory(id: string): Promise<AgentConversationDetail> {
+  return invoke<AgentConversationDetail>("agent_history_peek", { conversationId: id });
 }
 
 export async function retryAgentLastTurn(
@@ -45,6 +54,42 @@ export async function editAndRerunAgentTurn(
   return invoke<AcceptedAgentRun>("agent_edit_and_rerun", {
     messageId,
     text,
+    options: {
+      provider,
+      model,
+      thinkingEffort,
+      ...(mode ? { mode } : {}),
+      ...(profile ? { profile: toGuidancePayload(profile) } : {}),
+    },
+  });
+}
+
+export async function forkEditAgentTurn(
+  messageId: string,
+  text: string,
+  provider: AgentProvider,
+  options: AskAgentOptions,
+): Promise<AcceptedAgentRun> {
+  const { mode, profile, model, thinkingEffort } = options;
+  return invoke<AcceptedAgentRun>("agent_fork_edit_turn", {
+    messageId,
+    text,
+    options: {
+      provider,
+      model,
+      thinkingEffort,
+      ...(mode ? { mode } : {}),
+      ...(profile ? { profile: toGuidancePayload(profile) } : {}),
+    },
+  });
+}
+
+export async function continueStoppedTurn(
+  provider: AgentProvider,
+  options: AskAgentOptions,
+): Promise<AcceptedAgentRun> {
+  const { mode, profile, model, thinkingEffort } = options;
+  return invoke<AcceptedAgentRun>("agent_continue_stopped", {
     options: {
       provider,
       model,

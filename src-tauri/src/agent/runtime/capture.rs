@@ -1,4 +1,7 @@
-use crate::agent::{providers::stage_base64_png, *};
+use crate::agent::{
+    providers::{png_thumbnail_and_size, stage_base64_png},
+    *,
+};
 use std::sync::atomic::Ordering;
 
 pub(crate) const DEFAULT_IMAGE_CAPTURE_PROMPT: &str =
@@ -6,18 +9,28 @@ pub(crate) const DEFAULT_IMAGE_CAPTURE_PROMPT: &str =
 pub(crate) const DEFAULT_TEXT_CAPTURE_PROMPT: &str =
     "Explain and answer the clearest question or task in the selected text.";
 const MAX_TEXT_PREVIEW_CHARS: usize = 120;
+const MAX_STAGED_ITEMS: usize = 4;
+pub(super) const MAX_STAGED_TEXT_CHARS: usize = 12_000;
 
+#[derive(Clone)]
 pub(crate) enum StagedCapturePayload {
     Image(CapturedImage),
     SelectedText(String),
+    Quote(String),
+    HistoryRef {
+        conversation_id: String,
+        title: String,
+        excerpt: String,
+    },
 }
 
+#[derive(Clone)]
 pub(crate) struct StagedCaptureArtifact {
     pub snapshot: StagedCaptureSnapshot,
     pub payload: StagedCapturePayload,
 }
 
-fn summarize_selected_text(text: &str) -> String {
+pub(crate) fn summarize_selected_text(text: &str) -> String {
     let mut collapsed = String::new();
     let mut last_space = true;
     for ch in text.chars() {
@@ -62,11 +75,12 @@ impl AgentRuntime {
     }
 
     pub fn clear_staged_capture(&self) {
-        if let Ok(mut slot) = self.staged_capture.lock() {
-            *slot = None;
+        if let Ok(mut items) = self.staged_capture.lock() {
+            items.clear();
         }
         mutate(&self.updates, |state| {
             state.capture.staged = None;
+            state.capture.staged_items.clear();
         });
     }
 
@@ -74,78 +88,61 @@ impl AgentRuntime {
         if provider.capture_unavailable_reason().is_none() {
             return;
         }
-        let should_clear = self
-            .staged_capture
-            .lock()
-            .ok()
-            .and_then(|slot| {
-                slot.as_ref()
-                    .map(|item| matches!(item.payload, StagedCapturePayload::Image(_)))
-            })
-            .unwrap_or(false);
-        if should_clear {
-            self.clear_staged_capture();
-        }
+        let snapshots = {
+            let Ok(mut items) = self.staged_capture.lock() else {
+                return;
+            };
+            let before = items.len();
+            items.retain(|item| !matches!(item.payload, StagedCapturePayload::Image(_)));
+            if items.len() == before {
+                return;
+            }
+            items.iter().map(|item| item.snapshot.clone()).collect()
+        };
+        self.publish_staged_snapshots(None, snapshots);
     }
 
     pub(crate) fn peek_staged_capture_meta(&self) -> Option<(u64, bool)> {
-        self.staged_capture.lock().ok().and_then(|slot| {
-            slot.as_ref().map(|item| {
-                (
-                    item.snapshot.id,
-                    matches!(item.payload, StagedCapturePayload::Image(_)),
-                )
-            })
+        self.staged_capture.lock().ok().and_then(|items| {
+            let has_image = items
+                .iter()
+                .any(|item| matches!(item.payload, StagedCapturePayload::Image(_)));
+            items.last().map(|item| (item.snapshot.id, has_image))
         })
     }
 
+    pub(crate) fn peek_staged_artifacts(&self) -> Vec<StagedCaptureArtifact> {
+        self.staged_capture
+            .lock()
+            .ok()
+            .map(|items| items.clone())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     pub(crate) fn peek_staged_selected_text(&self, id: u64) -> Option<String> {
-        self.staged_capture.lock().ok().and_then(|slot| {
-            slot.as_ref()
-                .filter(|item| item.snapshot.id == id)
+        self.staged_capture.lock().ok().and_then(|items| {
+            items
+                .iter()
+                .find(|item| item.snapshot.id == id)
                 .and_then(|item| match &item.payload {
                     StagedCapturePayload::SelectedText(text) => Some(text.clone()),
-                    StagedCapturePayload::Image(_) => None,
+                    _ => None,
                 })
         })
     }
 
-    pub(crate) fn consume_turn_capture(
-        &self,
-        capture: Option<CapturedImage>,
-        staged_meta: Option<(u64, bool)>,
-    ) -> Option<CapturedImage> {
-        match (capture, staged_meta) {
-            (Some(image), _) => Some(image),
-            (None, Some((staged_id, _))) => {
-                self.take_staged_capture_if(staged_id)
-                    .and_then(|item| match item.payload {
-                        StagedCapturePayload::Image(image) => Some(image),
-                        StagedCapturePayload::SelectedText(_) => None,
-                    })
-            }
-            (None, None) => None,
-        }
-    }
-
-    pub(crate) fn take_staged_capture_if(&self, id: u64) -> Option<StagedCaptureArtifact> {
-        let taken = self.staged_capture.lock().ok().and_then(|mut slot| {
-            if slot.as_ref().is_some_and(|item| item.snapshot.id == id) {
-                slot.take()
-            } else {
-                None
-            }
-        });
-        if taken.is_some() {
+    pub(crate) fn take_staged_artifacts(&self) -> Vec<StagedCaptureArtifact> {
+        let taken = self
+            .staged_capture
+            .lock()
+            .ok()
+            .map(|mut items| std::mem::take(&mut *items))
+            .unwrap_or_default();
+        if !taken.is_empty() {
             mutate(&self.updates, |state| {
-                if state
-                    .capture
-                    .staged
-                    .as_ref()
-                    .is_some_and(|staged| staged.id == id)
-                {
-                    state.capture.staged = None;
-                }
+                state.capture.staged = None;
+                state.capture.staged_items.clear();
             });
         }
         taken
@@ -156,17 +153,13 @@ impl AgentRuntime {
         png_base64: &str,
         label: Option<String>,
     ) -> Result<StagedCaptureSnapshot, String> {
+        self.ensure_not_restricted()?;
         let current = self.snapshot();
-        if matches!(
-            current.status,
-            RunPhase::Starting | RunPhase::Streaming | RunPhase::Stopping
-        ) {
-            return Err("Finish or Stop the current answer before attaching an image.".into());
-        }
         if let Some(reason) = current.provider.capture_unavailable_reason() {
             return Err(reason.into());
         }
         let (image, width, height) = stage_base64_png(png_base64)?;
+        let thumbnail = png_thumbnail_and_size(image.path()).map(|(_, _, data)| data);
         let display_label = label
             .as_deref()
             .map(str::trim)
@@ -176,12 +169,19 @@ impl AgentRuntime {
             .take(48)
             .collect::<String>();
         let preview = format!("{width}×{height} PNG");
-        Ok(self.install_staged_capture(
+        Ok(self.install_staged_item(
             None,
-            "image",
-            "clipboard",
-            &display_label,
-            preview,
+            StagedCaptureSnapshot {
+                id: 0,
+                kind: "image".into(),
+                source: "clipboard".into(),
+                label: display_label,
+                preview,
+                text: None,
+                thumbnail_data_url: thumbnail,
+                conversation_id: None,
+                selected_message_ids: Vec::new(),
+            },
             StagedCapturePayload::Image(image),
         ))
     }
@@ -193,12 +193,24 @@ impl AgentRuntime {
         image: CapturedImage,
     ) -> StagedCaptureSnapshot {
         let label = visual_source_label(source);
-        self.install_staged_capture(
+        let thumb_info = png_thumbnail_and_size(image.path());
+        let (preview, thumbnail) = match thumb_info {
+            Some((width, height, data_url)) => (format!("{width}×{height} · PNG"), Some(data_url)),
+            None => (format!("{label} · PNG"), None),
+        };
+        self.install_staged_item(
             request_id,
-            "image",
-            source,
-            label,
-            format!("{label} · PNG"),
+            StagedCaptureSnapshot {
+                id: 0,
+                kind: "image".into(),
+                source: source.to_owned(),
+                label: label.to_owned(),
+                preview,
+                text: None,
+                thumbnail_data_url: thumbnail,
+                conversation_id: None,
+                selected_message_ids: Vec::new(),
+            },
             StagedCapturePayload::Image(image),
         )
     }
@@ -208,46 +220,82 @@ impl AgentRuntime {
         request_id: Option<u64>,
         text: String,
     ) -> StagedCaptureSnapshot {
-        let preview = summarize_selected_text(&text);
-        self.install_staged_capture(
+        let bounded: String = text.chars().take(MAX_STAGED_TEXT_CHARS).collect();
+        let preview = summarize_selected_text(&bounded);
+        let label = format!("Selected text · {} chars", bounded.chars().count());
+        self.install_staged_item(
             request_id,
-            "selectedText",
-            "selectedText",
-            "Selected text",
-            preview,
-            StagedCapturePayload::SelectedText(text),
+            StagedCaptureSnapshot {
+                id: 0,
+                kind: "selectedText".into(),
+                source: "selectedText".into(),
+                label,
+                preview,
+                text: Some(bounded.clone()),
+                thumbnail_data_url: None,
+                conversation_id: None,
+                selected_message_ids: Vec::new(),
+            },
+            StagedCapturePayload::SelectedText(bounded),
         )
     }
 
-    fn install_staged_capture(
+    pub(super) fn install_staged_item(
         &self,
         request_id: Option<u64>,
-        kind: &str,
-        source: &str,
-        label: &str,
-        preview: String,
+        mut snapshot: StagedCaptureSnapshot,
         payload: StagedCapturePayload,
     ) -> StagedCaptureSnapshot {
         let id = self.next_capture_id.fetch_add(1, Ordering::Relaxed) + 1;
-        let snapshot = StagedCaptureSnapshot {
-            id,
-            kind: kind.to_owned(),
-            source: source.to_owned(),
-            label: label.to_owned(),
-            preview,
+        snapshot.id = id;
+        let snapshots = {
+            if let Ok(mut items) = self.staged_capture.lock() {
+                match &payload {
+                    StagedCapturePayload::Image(_) => {
+                        items
+                            .retain(|item| !matches!(item.payload, StagedCapturePayload::Image(_)));
+                    }
+                    StagedCapturePayload::HistoryRef {
+                        conversation_id, ..
+                    } => {
+                        items.retain(|item| {
+                            !matches!(
+                                &item.payload,
+                                StagedCapturePayload::HistoryRef { conversation_id: existing, .. }
+                                if existing == conversation_id
+                            )
+                        });
+                    }
+                    _ => {}
+                }
+                while items.len() >= MAX_STAGED_ITEMS {
+                    items.remove(0);
+                }
+                items.push(StagedCaptureArtifact {
+                    snapshot: snapshot.clone(),
+                    payload,
+                });
+                items.iter().map(|item| item.snapshot.clone()).collect()
+            } else {
+                vec![snapshot.clone()]
+            }
         };
-        if let Ok(mut slot) = self.staged_capture.lock() {
-            *slot = Some(StagedCaptureArtifact {
-                snapshot: snapshot.clone(),
-                payload,
-            });
-        }
+        self.publish_staged_snapshots(request_id, snapshots);
+        snapshot
+    }
+
+    pub(super) fn publish_staged_snapshots(
+        &self,
+        request_id: Option<u64>,
+        snapshots: Vec<StagedCaptureSnapshot>,
+    ) {
         mutate(&self.updates, |state| {
             if request_id.is_none_or(|req| state.capture.request_id == req) {
                 state.capture.phase = "idle".into();
                 state.capture.error = None;
             }
-            state.capture.staged = Some(snapshot.clone());
+            state.capture.staged = snapshots.last().cloned();
+            state.capture.staged_items = snapshots;
             if state
                 .error
                 .as_deref()
@@ -256,7 +304,6 @@ impl AgentRuntime {
                 state.error = None;
             }
         });
-        snapshot
     }
 
     #[cfg(windows)]
@@ -310,8 +357,10 @@ impl AgentRuntime {
                 return;
             }
             let staged = s.capture.staged.take();
+            let staged_items = std::mem::take(&mut s.capture.staged_items);
             s.capture = CaptureSnapshot {
                 staged,
+                staged_items,
                 ..CaptureSnapshot::default()
             };
         });
@@ -325,8 +374,10 @@ impl AgentRuntime {
                 .is_some_and(|error| error.starts_with("Capture: "))
             {
                 let staged = s.capture.staged.take();
+                let staged_items = std::mem::take(&mut s.capture.staged_items);
                 s.capture = CaptureSnapshot {
                     staged,
+                    staged_items,
                     ..CaptureSnapshot::default()
                 };
                 s.error = None;

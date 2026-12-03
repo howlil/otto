@@ -179,7 +179,7 @@ afterEach(() => {
 });
 
 describe("Agent run wiring", () => {
-  test("pending submission locks navigation until the backend accepts the run", async () => {
+  test("pending submission keeps History browsable until the backend accepts the run", async () => {
     deferredAsk = new Promise((resolve) => {
       resolveDeferredAsk = resolve;
     });
@@ -187,7 +187,7 @@ describe("Agent run wiring", () => {
     await ask("Pending acceptance test");
 
     await waitFor(() =>
-      expect((screen.getByRole("button", { name: "Conversation history" }) as HTMLButtonElement).disabled).toBe(true),
+      expect((screen.getByRole("button", { name: "Conversation history" }) as HTMLButtonElement).disabled).toBe(false),
     );
     expect(buttonMatching(/Stop request/)).toBeTruthy();
 
@@ -195,7 +195,7 @@ describe("Agent run wiring", () => {
       resolveDeferredAsk?.({ runId: 11 });
     });
     await push(snapshot({ runId: 11, seq: 1, status: "starting" }));
-    expect((screen.getByRole("button", { name: "Conversation history" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "Conversation history" }) as HTMLButtonElement).disabled).toBe(false);
     await push(snapshot({ runId: 11, seq: 2, status: "stopped" }));
     await waitFor(() =>
       expect((screen.getByRole("button", { name: "Conversation history" }) as HTMLButtonElement).disabled).toBe(false),

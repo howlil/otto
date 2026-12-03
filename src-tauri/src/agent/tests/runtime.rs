@@ -612,6 +612,7 @@ async fn history_removal_during_native_close_keeps_prevalidated_transcript() {
             created_at: 1,
             updated_at: 1,
             interrupted: false,
+            pinned: false,
         })
         .unwrap();
     let (sender, mut receiver) = mpsc::channel(2);
@@ -736,6 +737,8 @@ fn terminal_snapshot(status: RunPhase) -> Snapshot {
             role: "user".into(),
             text: "Explain ownership".into(),
         }],
+        turn_attachments: std::collections::BTreeMap::new(),
+        continuity: None,
         activity: Vec::new(),
         capture: CaptureSnapshot::default(),
         queued_followup: None,
@@ -913,6 +916,7 @@ async fn opening_history_restores_transcript_without_provider_thread_identity() 
             created_at: 1,
             updated_at: 2,
             interrupted: false,
+            pinned: false,
         })
         .unwrap();
     mutate(&runtime.updates, |state| {
@@ -967,6 +971,7 @@ async fn restored_pi_history_uses_saved_model_for_capture_selection() {
             created_at: 1,
             updated_at: 1,
             interrupted: false,
+            pinned: false,
         })
         .unwrap();
 
@@ -1228,6 +1233,7 @@ async fn queued_delete_cannot_interleave_with_history_restore() {
             created_at: 1,
             updated_at: 1,
             interrupted: false,
+            pinned: false,
         })
         .unwrap();
     let (sender, mut receiver) = mpsc::channel(2);
@@ -1826,6 +1832,8 @@ fn old_run_cannot_replace_new_terminal_state() {
         usage: None,
         rate_limits: Vec::new(),
         messages: vec![],
+        turn_attachments: std::collections::BTreeMap::new(),
+        continuity: None,
         activity: Vec::new(),
         capture: CaptureSnapshot::default(),
         queued_followup: None,
@@ -2104,8 +2112,8 @@ fn assistant_guidance_tracks_mode_profile_changes_and_rejects_unknown_modes() {
     let runtime = AgentRuntime::new();
     assert!(runtime.set_guidance(Some("invalid".into()), None).is_err());
 
-    let mentor = runtime
-        .resolve_guidance(
+    runtime
+        .set_guidance(
             Some("mentor".into()),
             Some(AssistantProfile {
                 name: Some("Lili".into()),
@@ -2117,6 +2125,7 @@ fn assistant_guidance_tracks_mode_profile_changes_and_rejects_unknown_modes() {
             }),
         )
         .unwrap();
+    let mentor = runtime.resolve_guidance(None, None).unwrap();
     assert_eq!(mentor.mode, LearningMode::Mentor);
     assert_eq!(mentor.profile.name.as_deref(), Some("Lili"));
     assert_eq!(mentor.profile.role.as_deref(), Some("Developer"));
@@ -2141,6 +2150,7 @@ fn assistant_guidance_tracks_mode_profile_changes_and_rejects_unknown_modes() {
         .resolve_guidance(Some("direct".into()), None)
         .unwrap();
     assert_eq!(direct.mode, LearningMode::Direct);
+    assert_eq!(runtime.active_learning_mode(), LearningMode::Mentor);
     assert_eq!(direct.profile.language.as_deref(), Some("Indonesian"));
     assert_eq!(direct.profile.role.as_deref(), Some("Researcher"));
     assert!(runtime.should_include_guidance(&direct, true));
@@ -2188,13 +2198,28 @@ fn staged_captures_manage_lifecycle_replace_cleanup_and_auto_send_preference() {
     assert_eq!(staged_image.source, "clipboard");
     assert_eq!(staged_image.label, "Clipboard diagram");
     assert_eq!(staged_image.preview, "2×2 PNG");
-    assert_eq!(
-        runtime.snapshot().capture.staged.as_ref(),
-        Some(&staged_image)
+    assert!(
+        staged_image
+            .thumbnail_data_url
+            .as_deref()
+            .is_some_and(|url| url.starts_with("data:image/png;base64,"))
     );
+    assert_eq!(runtime.snapshot().capture.staged_items.len(), 2);
+    let edited = runtime
+        .update_staged_text(staged_text.id, "Explain mergesort simply".into())
+        .expect("staged text should be editable");
+    assert_eq!(edited.text.as_deref(), Some("Explain mergesort simply"));
+    let quote = runtime
+        .stage_quote("Amortized O(1) push".into(), None)
+        .expect("quote should stage");
+    assert_eq!(quote.kind, "quote");
+    assert_eq!(runtime.snapshot().capture.staged_items.len(), 3);
+    runtime.remove_staged_capture(staged_text.id);
+    assert_eq!(runtime.snapshot().capture.staged_items.len(), 2);
 
     runtime.clear_staged_capture();
     assert!(runtime.snapshot().capture.staged.is_none());
+    assert!(runtime.snapshot().capture.staged_items.is_empty());
     assert!(runtime.peek_staged_capture_meta().is_none());
 }
 
@@ -2535,4 +2560,37 @@ fn completed_followup_reuse_accepts_matching_model_and_effort_for_fast_providers
             SessionReuse::for_turn(&snapshot, &cwd, Some("model-a"), Some("high"), false);
         assert!(!provider.can_reuse_without_probe(&different_effort));
     }
+}
+
+#[test]
+fn ram_selected_text_persists_in_reconstructed_followup_prompt_only() {
+    use crate::agent::runtime::prompt::contextual_prompt_with_ram_context;
+    use std::collections::HashMap;
+
+    let messages = vec![
+        ChatMessage {
+            id: "1:user".into(),
+            role: "user".into(),
+            text: "Explain this paragraph.".into(),
+        },
+        ChatMessage {
+            id: "1:assistant".into(),
+            role: "assistant".into(),
+            text: "It introduces amortized analysis.".into(),
+        },
+    ];
+    let mut selected = HashMap::new();
+    selected.insert(
+        "1:user".into(),
+        "Amortized cost averages occasional expensive operations.".into(),
+    );
+    let (prompt, included) = contextual_prompt_with_ram_context(
+        &messages,
+        &selected,
+        "What does the first phrase mean?",
+    );
+    assert_eq!(included, 2);
+    assert!(prompt.contains("Amortized cost averages occasional expensive operations."));
+    assert!(prompt.contains("It introduces amortized analysis."));
+    assert!(prompt.contains("What does the first phrase mean?"));
 }

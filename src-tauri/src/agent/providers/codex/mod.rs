@@ -197,6 +197,8 @@ mod tests {
                 role: "assistant".into(),
                 text: String::new(),
             }],
+            turn_attachments: Default::default(),
+            continuity: None,
             activity: Vec::new(),
             capture: CaptureSnapshot::default(),
             queued_followup: None,

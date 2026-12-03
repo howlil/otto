@@ -19,12 +19,13 @@ pub use capture_types::CapturedImageOutcome;
 pub(crate) use capture_types::{
     CaptureReservation, capture_text_with_deadline, capture_with_deadline,
 };
-pub(crate) use conversation::ConversationSummary;
+pub(crate) use conversation::{ConversationRecord, ConversationSummary};
 #[cfg(test)]
 pub(crate) use model::default_workspace_path;
 pub use model::{
-    AcceptedRun, CaptureSnapshot, ChatMessage, Control, ModelOption, ProviderId, ProviderRateLimit,
-    ProviderReadiness, RunPhase, Snapshot, StagedCaptureSnapshot, TurnTiming, UsageSnapshot,
+    AcceptedRun, CaptureSnapshot, ChatMessage, ContextContinuity, Control,
+    MessageAttachmentSummary, ModelOption, ProviderId, ProviderRateLimit, ProviderReadiness,
+    RunPhase, Snapshot, StagedCaptureSnapshot, TurnTiming, UsageSnapshot,
 };
 pub(crate) use model::{
     MARKER_CLEAR_NOTICE, MAX_ASSISTANT_TEXT, ModelSelection, mutate, now_millis,

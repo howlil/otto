@@ -10,7 +10,7 @@ use crate::shell::notch::{
 use crate::shell::otto_os::circle_slot;
 use crate::shell::sizing::{DisplayGeometry, content_top, drawable_monitor, resolve_layouts};
 use std::sync::Mutex;
-use tauri::{State, WebviewWindow};
+use tauri::{Manager, State, WebviewWindow};
 
 fn default_true() -> bool {
     true
@@ -68,6 +68,30 @@ pub(super) struct HostState {
 #[derive(Default)]
 pub struct NotchHostState(pub(super) Mutex<HostState>);
 
+impl NotchHostState {
+    pub fn restore_visibility(&self, window: &WebviewWindow) -> Result<bool, String> {
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| "Notch host state unavailable.".to_string())?;
+        if state.revealed {
+            return Ok(true);
+        }
+        let Some(region) = state.region else {
+            return Ok(false);
+        };
+        if state.host.is_none() {
+            return Ok(false);
+        }
+        reveal(window)?;
+        #[cfg(windows)]
+        crate::platform::windows::region::apply_reported_region(window, &region, None, true)
+            .map_err(|error| error.to_string())?;
+        state.revealed = true;
+        Ok(false)
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostRequest {
@@ -97,6 +121,30 @@ pub fn notch_configure_host(
         report_startup_failure(&window, &state, error);
     }
     result
+}
+
+fn resolve_clamped_floating_host(
+    work: RectPx,
+    fallback: RectPx,
+    scale: f64,
+    capacity: (u32, u32),
+    pos: PositionPx,
+    surface_rect: Option<RectPx>,
+    compact: (u32, u32),
+) -> Result<(RectPx, HostAnchor), String> {
+    let target_work = if work.width > 0 && work.height > 0 {
+        work
+    } else {
+        fallback
+    };
+    let host_w = ((f64::from(capacity.0) * scale).round() as u32)
+        .min(target_work.width)
+        .max(1);
+    let default_h = ((f64::from(capacity.1) * scale).round() as u32)
+        .min(target_work.height)
+        .max(1);
+    let screen_surface = resolve_surface_rect(pos, surface_rect, host_w, default_h, compact, scale);
+    resolve_floating_host(target_work, scale, capacity, screen_surface)
 }
 
 fn configure_host(
@@ -188,18 +236,15 @@ fn configure_host(
             "agentCompact"
         };
         let compact = layouts.get(compact_key).copied().unwrap_or((228, 40));
-        let default_h = ((f64::from(height) * scale).round() as u32)
-            .min(work.size.height)
-            .max(1);
-        let screen_surface = resolve_surface_rect(
+        resolve_clamped_floating_host(
+            work_rect,
+            drawable,
+            scale,
+            (width, height),
             pos,
             surface_rect,
-            host_width.min(work.size.width).max(1),
-            default_h,
             compact,
-            scale,
-        );
-        resolve_floating_host(work_rect, scale, (width, height), screen_surface)?
+        )?
     } else {
         let target_position = position.or(slot.map(|slot| slot.position));
         let rect = host_bounds(
@@ -349,15 +394,17 @@ fn update_region(
     #[cfg(not(windows))]
     let _ = unchanged;
     if !state.revealed {
+        if super::lifecycle::is_restricted(window.app_handle())
+            || super::overlay::is_ui_hidden(window.app_handle())
+        {
+            state.region = Some(region);
+            state.order.sequence = region.sequence;
+            return Ok(true);
+        }
         reveal(window)?;
         #[cfg(windows)]
-        crate::platform::windows::region::apply_reported_region(
-            window,
-            &region,
-            Some(&region),
-            true,
-        )
-        .map_err(|error| error.to_string())?;
+        crate::platform::windows::region::apply_reported_region(window, &region, None, true)
+            .map_err(|error| error.to_string())?;
         state.revealed = true;
     }
     state.region = Some(region);
@@ -370,4 +417,73 @@ fn report_startup_failure(window: &WebviewWindow, state: &NotchHostState, error:
         return;
     }
     show_startup_error_and_exit(window, error);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_within(bounds: RectPx, area: RectPx) {
+        assert!(bounds.x >= area.x);
+        assert!(bounds.y >= area.y);
+        assert!(
+            i64::from(bounds.x) + i64::from(bounds.width)
+                <= i64::from(area.x) + i64::from(area.width)
+        );
+        assert!(
+            i64::from(bounds.y) + i64::from(bounds.height)
+                <= i64::from(area.y) + i64::from(area.height)
+        );
+    }
+
+    #[test]
+    fn floating_host_clamps_disconnected_monitor_positions_into_work_area() {
+        let work = RectPx {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1040,
+        };
+        let fallback = RectPx {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        for saved in [
+            PositionPx::plain(2600, 180),
+            PositionPx::plain(-2400, -900),
+            PositionPx::plain(800, 2200),
+        ] {
+            let (bounds, _) = resolve_clamped_floating_host(
+                work,
+                fallback,
+                1.0,
+                (550, 610),
+                saved,
+                None,
+                (228, 40),
+            )
+            .unwrap();
+            assert_within(bounds, work);
+        }
+
+        let zero_work = RectPx {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
+        };
+        let (bounds, _) = resolve_clamped_floating_host(
+            zero_work,
+            fallback,
+            1.0,
+            (550, 610),
+            PositionPx::plain(3200, 1600),
+            None,
+            (228, 40),
+        )
+        .unwrap();
+        assert_within(bounds, fallback);
+    }
 }

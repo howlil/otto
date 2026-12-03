@@ -3,7 +3,7 @@ use super::session::ensure_session_can_reset;
 use crate::agent::conversation as history;
 use crate::agent::error::AgentError;
 use crate::agent::*;
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 impl AgentRuntime {
     #[cfg(test)]
@@ -57,12 +57,15 @@ impl AgentRuntime {
         run_id: u64,
         text: &str,
         truncate_to: Option<usize>,
+        attachments: Vec<MessageAttachmentSummary>,
     ) {
+        let user_id = format!("{run_id}:user");
         let pending = ChatMessage {
-            id: format!("{run_id}:user"),
+            id: user_id.clone(),
             role: "user".into(),
             text: text.to_owned(),
         };
+        let mut keep_ids: Option<HashSet<String>> = None;
         mutate(&self.updates, |state| {
             if state.run_id == run_id {
                 if let Some(index) = truncate_to {
@@ -75,8 +78,23 @@ impl AgentRuntime {
                 {
                     state.messages.push(pending);
                 }
+                if !attachments.is_empty() {
+                    state.turn_attachments.insert(user_id.clone(), attachments);
+                }
+                if truncate_to.is_some() {
+                    let ids: HashSet<String> = state
+                        .messages
+                        .iter()
+                        .map(|message| message.id.clone())
+                        .collect();
+                    state.turn_attachments.retain(|id, _| ids.contains(id));
+                    keep_ids = Some(ids);
+                }
             }
         });
+        if let Some(ids) = keep_ids {
+            self.prune_turn_contexts(&ids);
+        }
         let conversation = Arc::clone(&self.conversation);
         let updates = self.updates.clone();
         tokio::task::spawn_blocking(move || {
@@ -109,6 +127,17 @@ impl AgentRuntime {
             .history
             .export_markdown(id)
             .map_err(String::from)
+    }
+
+    pub fn history_pin(&self, id: &str, pinned: bool) -> Result<(), String> {
+        self.conversation
+            .history
+            .pin(id, pinned)
+            .map_err(String::from)
+    }
+
+    pub fn history_peek(&self, id: &str) -> Result<history::ConversationRecord, String> {
+        self.conversation.history.open(id).map_err(String::from)
     }
 
     pub async fn history_open(&self, id: &str) -> Result<Snapshot, String> {
@@ -157,6 +186,13 @@ impl AgentRuntime {
                 state.rate_limits.clear();
             }
             state.messages = record.messages.clone();
+            state.turn_attachments.clear();
+            let total = record.messages.len();
+            state.continuity = (total > 0).then(|| ContextContinuity {
+                mode: "reconstructed".into(),
+                included_messages: total.min(12),
+                total_messages: total,
+            });
             state.status = if record.interrupted {
                 RunPhase::Failed
             } else {

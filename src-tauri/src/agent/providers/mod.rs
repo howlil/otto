@@ -23,4 +23,6 @@ pub(in crate::agent::providers) use support::rate_limits;
 pub(in crate::agent::providers) use support::{
     authentication_required, encode_png_capture, find_executable, refreshed_path_override,
 };
-pub(in crate::agent) use support::{refresh_live_path, stage_base64_png};
+pub(in crate::agent) use support::{
+    png_data_url, png_thumbnail_and_size, refresh_live_path, stage_base64_png,
+};

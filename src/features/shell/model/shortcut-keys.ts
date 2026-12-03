@@ -1,6 +1,7 @@
 import type { ShortcutAttempt, ShortcutKeyInput } from "../../../shared/ui";
 
 export const DEFAULT_SHELL_SHORTCUT = "Ctrl+Alt+O";
+export const DEFAULT_HIDE_SHORTCUT = "Ctrl+Alt+H";
 
 const modifierCode = /^(Control|Shift|Alt|Meta|OS)(Left|Right)$/;
 

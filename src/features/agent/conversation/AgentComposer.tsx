@@ -1,103 +1,60 @@
-import type { FormEvent, Ref } from "react";
-import type {
-  AgentProvider,
-  CapturePhase,
-  CaptureSource,
-  LearningMode,
-  StagedCapture,
-} from "../../../platform/tauri";
+import type { RefObject } from "react";
+import type { AgentConversationSummary } from "../../../platform/tauri";
 import { TextArea, VisuallyHidden } from "../../../shared/ui";
+import type { AgentComposerProps } from "./composer-types";
+import { AtHistoryMenu } from "./AtHistoryMenu";
 import { ComposerActionRow } from "./ComposerActions";
 import { ComposerAttachments, composerPlaceholder } from "./ComposerAttachments";
 import { ComposerCameraControl } from "./ComposerCaptureBar";
 import { LearningModePicker, SlashModeMenu } from "./LearningModeMenu";
-import { useComposerImageInput, useSlashModeController } from "./useSlashModeController";
+import { useAgentComposerState } from "./useAgentComposerState";
 
-type AgentComposerProps = {
-  provider: AgentProvider;
-  imageTransport: boolean;
-  captureSource: CaptureSource;
-  composerRef: Ref<HTMLDivElement>;
-  draft: string;
-  setDraft: (draft: string) => void;
-  mode?: LearningMode;
-  onModeChange?: (mode: LearningMode) => void;
-  stagedCapture?: StagedCapture | null;
-  onClearStagedCapture?: () => void;
-  onQuickAction?: (mode: LearningMode, prompt: string) => void;
-  onStageImage?: (file: File) => void;
-  onCaptureSource?: (source: Exclude<CaptureSource, "selectedText">) => void;
-  queuedFollowup?: string | null;
-  canQueue?: boolean;
-  onQueueFollowup?: () => Promise<void>;
-  onClearQueuedFollowup?: () => Promise<void>;
-  busy: boolean;
-  captureBusy: boolean;
-  capturePhase: CapturePhase;
-  canSend: boolean;
-  stopping: boolean;
-  onCapture: () => void;
-  send: () => Promise<void>;
-  stop: () => Promise<void>;
+const COMPOSER_SHAPES = {
+  expandedForm: "min-h-[68px] flex-col gap-0 rounded-[22px] px-[10px] pb-[10px] pt-[10px]",
+  compactForm: "min-h-[44px] flex-row items-center gap-[5px] rounded-full p-[5px]",
+  expandedInput: "block max-h-[105px] min-h-[19px] w-full",
+  compactInput: "min-h-[19px] min-w-0 max-h-[19px] flex-1",
 };
 
-function renderCaptureControl(props: AgentComposerProps) {
-  if (!props.imageTransport || props.captureSource === "selectedText") return null;
-  return (
+function renderControls(props: AgentComposerProps, disabled: boolean, expanded: boolean) {
+  const triggerCapture =
+    props.captureSource === "selectedText" && props.onCaptureSource
+      ? () => props.onCaptureSource?.("region")
+      : props.onCapture;
+  const captureControl = props.imageTransport ? (
     <ComposerCameraControl
       capturePhase={props.capturePhase}
       captureSource={props.captureSource}
       busy={props.busy}
       captureBusy={props.captureBusy}
-      onCapture={props.onCapture}
+      onCapture={triggerCapture}
       onCaptureSource={props.onCaptureSource}
     />
-  );
-}
-
-function renderModeControl(props: AgentComposerProps, disabled: boolean, expanded: boolean) {
-  if (!props.onModeChange) return null;
-  return (
+  ) : null;
+  const modeControl = props.onModeChange ? (
     <LearningModePicker
       mode={props.mode ?? "direct"}
       disabled={disabled}
       align={expanded ? "left" : "right"}
       onSelect={props.onModeChange}
     />
-  );
+  ) : null;
+  return { captureControl, modeControl };
 }
 
-export function AgentComposer(props: AgentComposerProps) {
-  const stagedCapture = props.stagedCapture ?? null;
-  const queuedFollowup = props.queuedFollowup ?? null;
-  const slash = useSlashModeController({
-    draft: props.draft,
-    busy: props.busy,
-    canSend: props.canSend,
-    canQueue: props.canQueue ?? false,
-    setDraft: props.setDraft,
-    onModeChange: props.onModeChange,
-    send: props.send,
-    queueFollowup: props.onQueueFollowup,
-  });
-  const expanded = slash.expanded || Boolean(stagedCapture) || Boolean(queuedFollowup);
-  const disabled = props.busy || props.captureBusy;
-  const imageInput = useComposerImageInput(props.onStageImage, disabled);
-  const captureControl = renderCaptureControl(props);
-  const modeControl = renderModeControl(props, disabled, expanded);
-  const formShape = expanded
-    ? "min-h-[68px] flex-col gap-0 rounded-[22px] px-[10px] pb-[10px] pt-[10px]"
-    : "min-h-[44px] flex-row items-center gap-[5px] rounded-full p-[5px]";
-  const inputShape = expanded
-    ? "block max-h-[105px] min-h-[19px] w-full"
-    : "min-h-[19px] min-w-0 max-h-[19px] flex-1";
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    slash.trySubmit();
-  };
-
+function ComposerMenus({
+  slash,
+  atHistory,
+  conversations,
+  anchorRef,
+}: {
+  slash: ReturnType<typeof useAgentComposerState>["slash"];
+  atHistory: ReturnType<typeof useAgentComposerState>["atHistory"];
+  conversations: AgentConversationSummary[];
+  anchorRef: RefObject<HTMLElement | null>;
+}) {
   return (
-    <div ref={props.composerRef} className="relative shrink-0 px-3 pb-3 pt-[7px]">
+    <>
       {slash.slashOpen && (
         <SlashModeMenu
           options={slash.slashOptions}
@@ -105,8 +62,47 @@ export function AgentComposer(props: AgentComposerProps) {
           onPick={(option) => slash.pickMode(option.id)}
         />
       )}
+      <AtHistoryMenu
+        open={atHistory.open}
+        query={atHistory.query}
+        conversations={conversations}
+        activeIndex={atHistory.activeIndex}
+        anchorRef={anchorRef}
+        onSelect={atHistory.select}
+        onHover={atHistory.setActiveIndex}
+        onClose={atHistory.close}
+      />
+    </>
+  );
+}
+
+export function AgentComposer(props: AgentComposerProps) {
+  const {
+    anchorRef,
+    stagedCapture,
+    stagedItems,
+    queuedFollowup,
+    disabled,
+    slash,
+    atHistory,
+    imageInput,
+    submit,
+    onPromptKeyDown,
+    expanded,
+  } = useAgentComposerState(props);
+  const { captureControl, modeControl } = renderControls(props, disabled, expanded);
+
+  return (
+    <div ref={props.composerRef} className="relative shrink-0 px-3 pb-3 pt-[7px]">
+      <ComposerMenus
+        slash={slash}
+        atHistory={atHistory}
+        conversations={props.conversations ?? []}
+        anchorRef={anchorRef}
+      />
       <form
-        className={`flex border border-transparent bg-otto-control-deep transition-[border-color,background] duration-150 hover:bg-otto-control-hover focus-within:border-otto-line-hover ${formShape}`}
+        ref={anchorRef}
+        className={`flex border border-transparent bg-otto-control-deep transition-[border-color,background] duration-150 hover:bg-otto-control-hover focus-within:border-otto-line-hover ${expanded ? COMPOSER_SHAPES.expandedForm : COMPOSER_SHAPES.compactForm}`}
         onSubmit={submit}
         onPaste={imageInput.onPaste}
         onDragOver={imageInput.onDragOver}
@@ -115,10 +111,17 @@ export function AgentComposer(props: AgentComposerProps) {
         <ComposerAttachments
           queuedFollowup={queuedFollowup}
           stagedCapture={stagedCapture}
+          stagedItems={stagedItems}
           stopping={props.stopping}
           disabled={disabled}
+          onEditQueuedFollowup={props.onEditQueuedFollowup}
           onClearQueuedFollowup={props.onClearQueuedFollowup}
           onClearStagedCapture={props.onClearStagedCapture}
+          onRemoveStagedItem={props.onRemoveStagedItem}
+          onEditStagedText={props.onEditStagedText}
+          onLoadStagedImage={props.onLoadStagedImage}
+          onLoadHistoryDetail={props.onLoadHistoryDetail}
+          onSaveHistorySelection={props.onSaveHistorySelection}
           onQuickAction={props.onQuickAction}
         />
         <VisuallyHidden htmlFor="otto-prompt">Question for the selected agent</VisuallyHidden>
@@ -138,12 +141,13 @@ export function AgentComposer(props: AgentComposerProps) {
             props.setDraft(event.target.value);
             slash.resetIndex();
           }}
-          className={`otto-scrollbar-hidden resize-none border-0 bg-transparent px-1 text-otto-md leading-[1.5] text-otto-text outline-none shadow-none placeholder:text-otto-text-subtle ${inputShape}`}
-          onKeyDown={slash.onPromptKeyDown}
+          className={`otto-scrollbar-hidden resize-none border-0 bg-transparent px-1 text-otto-md leading-[1.5] text-otto-text outline-none shadow-none placeholder:text-otto-text-subtle ${expanded ? COMPOSER_SHAPES.expandedInput : COMPOSER_SHAPES.compactInput}`}
+          onKeyDown={onPromptKeyDown}
         />
         <ComposerActionRow
           expanded={expanded}
           captureControl={captureControl}
+          contextControl={props.contextControl}
           modeControl={modeControl}
           busy={props.busy}
           stopping={props.stopping}

@@ -40,6 +40,12 @@ impl ReadinessProbeState {
             self.active.take();
         }
     }
+
+    pub fn cancel_all(&mut self) {
+        if let Some((_, cancel)) = self.active.take() {
+            let _ = cancel.send(());
+        }
+    }
 }
 
 #[cfg(test)]

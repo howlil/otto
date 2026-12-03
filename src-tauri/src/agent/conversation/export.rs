@@ -72,8 +72,17 @@ pub(super) fn matching_preview(
     }
     record
         .messages
-        .first()
-        .map(|message| message.text.chars().take(max_chars).collect())
+        .iter()
+        .rev()
+        .find(|message| message.role == "assistant" && !message.text.trim().is_empty())
+        .or_else(|| {
+            record
+                .messages
+                .iter()
+                .rev()
+                .find(|message| !message.text.trim().is_empty())
+        })
+        .map(|message| compact_snippet(&message.text, "", max_chars))
         .unwrap_or_default()
 }
 

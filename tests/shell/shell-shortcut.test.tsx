@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 let toggle: (() => void) | undefined;
 let fail = false;
 let shortcut = "Ctrl+Alt+O";
+let hideShortcut = "Ctrl+Alt+H";
 mock.module("../../src/platform/tauri/runtime", () => ({ nativeAvailable: true }));
 mock.module("../../src/platform/tauri/shell-shortcut", () => ({
   nativeAvailable: true,
@@ -16,8 +17,14 @@ mock.module("../../src/platform/tauri/shell-shortcut", () => ({
     if (value) shortcut = value;
     return shortcut;
   },
+  shellHideShortcut: async (value?: string) => {
+    if (fail) throw new Error("Shortcut already used by another Otto action.");
+    if (value) hideShortcut = value;
+    return hideShortcut;
+  },
 }));
 const { BehaviorSettings } = await import("../../src/features/shell/ui/settings/BehaviorSettings");
+const { ShellShortcutSection } = await import("../../src/features/shell/ui/settings/ShellShortcutSection");
 const { useShellShortcut } = await import("../../src/features/shell/hooks/useShellShortcut");
 const { useShellInteraction } = await import("../../src/features/shell/hooks/useShellInteraction");
 const { defaults } = await import("../../src/features/shell/model/preferences");
@@ -30,7 +37,7 @@ function Harness() {
     <BehaviorSettings prefs={defaults} change={() => {}} />
   </section>;
 }
-afterEach(() => { cleanup(); fail = false; shortcut = "Ctrl+Alt+O"; });
+afterEach(() => { cleanup(); fail = false; shortcut = "Ctrl+Alt+O"; hideShortcut = "Ctrl+Alt+H"; });
 
 test("global shortcut expands and compacts Agent without losing the draft", async () => {
   render(<Harness />);
@@ -74,4 +81,19 @@ test("recording a valid combination applies it immediately and invalid ones expl
   await waitFor(() => expect(shortcut).toBe("Ctrl+Shift+P"));
   await waitFor(() => expect(recorder().textContent).toContain("Shift"));
   expect(screen.queryByText("Save")).toBeNull();
+});
+
+test("Shortcuts section configures the hide/show window shortcut independently", async () => {
+  render(<ShellShortcutSection />);
+  const hideRecorder = () => document.getElementById("otto-hide-shortcut") as HTMLButtonElement;
+  await waitFor(() => expect(hideRecorder().textContent).toContain("H"));
+  fireEvent.click(hideRecorder());
+  fireEvent.keyDown(hideRecorder(), { key: "k", code: "KeyK", ctrlKey: true, altKey: true });
+  await waitFor(() => expect(hideShortcut).toBe("Ctrl+Alt+K"));
+  await waitFor(() => expect(hideRecorder().textContent).toContain("K"));
+  fail = true;
+  fireEvent.click(hideRecorder());
+  fireEvent.keyDown(hideRecorder(), { key: "o", code: "KeyO", ctrlKey: true, altKey: true });
+  await screen.findByText("Error: Shortcut already used by another Otto action.");
+  expect(hideShortcut).toBe("Ctrl+Alt+K");
 });

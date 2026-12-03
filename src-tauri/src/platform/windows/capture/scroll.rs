@@ -394,6 +394,9 @@ impl IncrementalStitcher {
 }
 
 fn send_wheel_down() -> bool {
+    if super::automation_suspended() {
+        return false;
+    }
     let input = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -423,19 +426,19 @@ where
     C: FnMut() -> Result<RgbaFrame, String>,
     V: Fn() -> bool,
 {
+    if super::automation_suspended() {
+        return Err("Scrolling capture is disabled during restricted mode.".into());
+    }
     if !verify_target() {
         return Err("Capture target changed before capture. Focus it and retry.".into());
     }
     let _foreground = focus_target(hwnd, own_pid, window_pid, &verify_target)?;
     let mut stitcher = IncrementalStitcher::new(capture_frame()?, limits)?;
-
     let _cursor = CursorRestore::capture();
-    let window_height = rect.bottom - rect.top;
     let center_x = rect.left + (rect.right - rect.left) / 2;
-    let target_y = (rect.bottom - (window_height / 4).max(24))
+    let target_y = (rect.bottom - ((rect.bottom - rect.top) / 4).max(24))
         .clamp(rect.top + 8, (rect.bottom - 8).max(rect.top + 8));
     unsafe { SetCursorPos(center_x, target_y) };
-
     let started = Instant::now();
     for _ in 0..MAX_SCROLL_STEPS {
         if started.elapsed() >= MAX_SCROLL_DURATION {
@@ -455,7 +458,6 @@ where
             break;
         }
     }
-
     Ok(stitcher.finish())
 }
 

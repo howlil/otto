@@ -290,6 +290,8 @@ describe("Profile settings, onboarding, and empty state starters", () => {
     });
     expect(screen.getByRole("button", { name: "Clear" })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("Lili");
+    fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
     expect((screen.getByLabelText("Name") as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("Role") as HTMLInputElement).value).toBe("");
     expect((screen.getByLabelText("Answer language") as HTMLInputElement).value).toBe("");

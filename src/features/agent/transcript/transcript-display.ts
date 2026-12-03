@@ -22,10 +22,16 @@ function resolveTranscriptIssue(agent: AgentTranscriptModel) {
 export function resolveTranscriptDisplay(agent: AgentTranscriptModel) {
   const { snapshot, readiness, draft, captureBusy, busy } = agent;
   const stagedCapture = snapshot.capture.staged ?? null;
+  const stagedItems =
+    snapshot.capture.stagedItems && snapshot.capture.stagedItems.length > 0
+      ? snapshot.capture.stagedItems
+      : stagedCapture
+        ? [stagedCapture]
+        : [];
   const queuedFollowup = snapshot.queuedFollowup ?? null;
   const issues = resolveTranscriptIssue(agent);
   const canAct = !busy && !captureBusy && readiness.status === "ready";
-  const canSend = canAct && (draft.trim().length > 0 || stagedCapture !== null);
+  const canSend = canAct && (draft.trim().length > 0 || stagedItems.length > 0);
   const canQueue =
     busy &&
     snapshot.status !== "stopping" &&
@@ -37,12 +43,13 @@ export function resolveTranscriptDisplay(agent: AgentTranscriptModel) {
     snapshot.status === "idle" &&
     !issues.issue &&
     !issues.captureFailure &&
-    !stagedCapture;
+    stagedItems.length === 0;
   const showOnboarding =
     Boolean(agent.onboardingOpen) || (Boolean(agent.onboardingPending) && canShowIntro);
   const showEmptyState = !showOnboarding && canShowIntro && canAct;
   return {
     stagedCapture,
+    stagedItems,
     queuedFollowup,
     ...issues,
     canAct,

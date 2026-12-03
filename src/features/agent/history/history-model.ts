@@ -5,7 +5,7 @@ const HOUR = 3_600_000;
 const DAY = 86_400_000;
 export const TITLE_MAX = 120;
 
-export type HistoryDateBucket = "Today" | "Yesterday" | "Earlier this week" | "Older";
+export type HistoryDateBucket = "Pinned" | "Today" | "Yesterday" | "Earlier this week" | "Older";
 
 export type HistoryConversationGroup = {
   label: HistoryDateBucket;
@@ -47,6 +47,7 @@ export function orderConversations(
 ): AgentConversationSummary[] {
   return [...conversations].sort(
     (left, right) =>
+      Number(Boolean(right.pinned)) - Number(Boolean(left.pinned)) ||
       toTimestampMs(right.updatedAt) - toTimestampMs(left.updatedAt) ||
       left.id.localeCompare(right.id),
   );
@@ -117,7 +118,7 @@ function classifyDateBucket(updatedAt: number, now: number): HistoryDateBucket {
   ).getTime();
   const yesterdayStart = todayStart - DAY;
   const weekStart = todayStart - 6 * DAY;
-  if (updatedMs >= todayStart || now - updatedMs < DAY) return "Today";
+  if (updatedMs >= todayStart) return "Today";
   if (updatedMs >= yesterdayStart) return "Yesterday";
   if (updatedMs >= weekStart) return "Earlier this week";
   return "Older";
@@ -129,12 +130,12 @@ export function groupConversationsByDate(
 ): HistoryConversationGroup[] {
   const buckets = new Map<HistoryDateBucket, AgentConversationSummary[]>();
   for (const conversation of conversations) {
-    const label = classifyDateBucket(conversation.updatedAt, now);
+    const label = conversation.pinned ? "Pinned" : classifyDateBucket(conversation.updatedAt, now);
     const group = buckets.get(label);
     if (group) group.push(conversation);
     else buckets.set(label, [conversation]);
   }
-  const order: HistoryDateBucket[] = ["Today", "Yesterday", "Earlier this week", "Older"];
+  const order: HistoryDateBucket[] = ["Pinned", "Today", "Yesterday", "Earlier this week", "Older"];
   return order
     .filter((label) => buckets.has(label))
     .map((label) => ({ label, items: buckets.get(label) ?? [] }));

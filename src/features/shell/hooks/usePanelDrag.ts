@@ -4,6 +4,7 @@ import type { PanelPosition, Placement } from "../model/preferences";
 
 function canDragTarget(target: EventTarget | null): boolean {
   if (!(target instanceof Element)) return true;
+  if (target.closest("[data-otto-resize-handle]")) return false;
   if (target.closest("[data-otto-drag-surface]")) return true;
   return !target.closest("button, input, textarea, select, a, [contenteditable='true']");
 }

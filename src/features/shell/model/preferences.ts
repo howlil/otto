@@ -1,5 +1,5 @@
 export type Page = "agent" | "settings";
-export type SettingsTab = "assistant" | "capture" | "behavior" | "position" | "general";
+export type SettingsTab = "assistant" | "capture" | "shortcuts" | "appearance" | "general";
 export type SettingsFocus = "capture-shortcut";
 export type Motion = "fluid" | "gentle" | "reduced";
 export type Placement = "floating" | "attached";
@@ -14,6 +14,13 @@ export type PanelPosition = {
   anchorY?: VerticalAnchor;
   height?: number;
 };
+export type PanelSize = {
+  width: number | null;
+  height: number | null;
+};
+
+export const PANEL_WIDTH_RANGE = [380, 920] as const;
+export const PANEL_HEIGHT_RANGE = [240, 860] as const;
 
 export type Preferences = {
   placement: Placement;
@@ -27,6 +34,7 @@ export type Preferences = {
   motion: Motion;
   topOffset: number;
   position: PanelPosition | null;
+  panelSize: PanelSize | null;
   backgroundStyle: BackgroundStyle;
   backgroundOpacity: number;
 };
@@ -43,6 +51,7 @@ export const defaults: Preferences = {
   motion: "fluid",
   topOffset: 20,
   position: null,
+  panelSize: null,
   backgroundStyle: "solid",
   backgroundOpacity: 78,
 };
@@ -91,8 +100,25 @@ function validPosition(value: unknown): boolean {
   return validX && validY && validOptionalHeight(position.height);
 }
 
+function validPanelDim(value: unknown, range: readonly [number, number]): boolean {
+  if (value === null || value === undefined) return true;
+  return (
+    typeof value === "number" && Number.isInteger(value) && value >= range[0] && value <= range[1]
+  );
+}
+
+function validPanelSize(value: unknown): boolean {
+  if (value === null) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const size = value as Record<string, unknown>;
+  return (
+    validPanelDim(size.width, PANEL_WIDTH_RANGE) && validPanelDim(size.height, PANEL_HEIGHT_RANGE)
+  );
+}
+
 function validPreference(key: keyof Preferences, value: unknown): boolean {
   if (key === "position") return validPosition(value);
+  if (key === "panelSize") return validPanelSize(value);
   if (typeof value !== typeof defaults[key]) return false;
   if (typeof value === "number") {
     const range = limits[key];

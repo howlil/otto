@@ -28,6 +28,9 @@ impl Drop for ComApartment {
 }
 
 pub(super) fn capture_selected_text() -> Result<String, String> {
+    if super::automation_suspended() {
+        return Err("Selected-text capture is disabled during restricted mode.".into());
+    }
     let _apartment = ComApartment::initialize()?;
     let automation: IUIAutomation = unsafe {
         CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)

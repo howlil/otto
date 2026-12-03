@@ -48,6 +48,7 @@ const SENSITIVE_KEY_SIGNALS: &[&str] = &[
     "cookie",
     "credential",
     "private_key",
+    "privatekey",
 ];
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

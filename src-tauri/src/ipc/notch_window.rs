@@ -83,15 +83,35 @@ pub(super) fn pick_monitor(
 pub(super) fn reveal(window: &WebviewWindow) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+            ShowWindow,
+        };
         crate::platform::windows::overlay::ensure_tool_style(window)
             .map_err(|error| error.to_string())?;
         let hwnd = window.hwnd().map_err(|error| error.to_string())?;
         unsafe {
             ShowWindow(hwnd.0 as _, SW_SHOWNOACTIVATE);
+            SetWindowPos(
+                hwnd.0 as _,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
         }
+        window
+            .with_webview(|webview| unsafe {
+                let controller = webview.controller();
+                let _ = controller.SetIsVisible(true);
+                let _ = controller.NotifyParentWindowPositionChanged();
+            })
+            .map_err(|error| error.to_string())?;
         crate::platform::windows::overlay::ensure_tool_style(window)
             .map_err(|error| error.to_string())?;
+        let _ = crate::platform::windows::overlay::ensure_capture_protection(window);
     }
     #[cfg(not(windows))]
     window.show().map_err(|error| error.to_string())?;

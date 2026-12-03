@@ -225,7 +225,10 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
-        unsafe { CloseHandle(self.0) };
+        unsafe {
+            TerminateJobObject(self.0, 1);
+            CloseHandle(self.0);
+        }
     }
 }
 

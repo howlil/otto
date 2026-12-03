@@ -4,11 +4,15 @@ import { nativeAvailable } from "../../../platform/tauri/runtime";
 
 const IDLE_LOW_MEMORY_DELAY_MS = 15_000;
 
-export function useIdleMemoryMode(active: boolean, delayMs = IDLE_LOW_MEMORY_DELAY_MS) {
+export function useIdleMemoryMode(
+  active: boolean,
+  delayMs = IDLE_LOW_MEMORY_DELAY_MS,
+  restricted = false,
+) {
   const lowRef = useRef(false);
 
   useEffect(() => {
-    if (!nativeAvailable) return;
+    if (!nativeAvailable || restricted) return;
     if (active) {
       if (lowRef.current) {
         lowRef.current = false;
@@ -24,5 +28,5 @@ export function useIdleMemoryMode(active: boolean, delayMs = IDLE_LOW_MEMORY_DEL
       });
     }, delayMs);
     return () => window.clearTimeout(timer);
-  }, [active, delayMs]);
+  }, [active, delayMs, restricted]);
 }

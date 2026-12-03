@@ -9,6 +9,7 @@ export function useShellFocus({
   expanded,
   mode,
   clickOutside,
+  tempPinned = false,
   setPage,
   collapse,
   dismiss,
@@ -17,13 +18,14 @@ export function useShellFocus({
   expanded: boolean;
   mode: "compact" | "preview" | "pinned";
   clickOutside: boolean;
+  tempPinned?: boolean;
   setPage: Dispatch<SetStateAction<Page>>;
   collapse: () => void;
   dismiss: () => void;
 }) {
   const previousPage = useRef<Page>(page);
-  const focusPolicy = useRef({ mode, clickOutside });
-  focusPolicy.current = { mode, clickOutside };
+  const focusPolicy = useRef({ mode, clickOutside, tempPinned });
+  focusPolicy.current = { mode, clickOutside, tempPinned };
   const compactButton = useRef<HTMLButtonElement>(null);
   const settingsButton = useRef<HTMLButtonElement>(null);
 
@@ -40,6 +42,7 @@ export function useShellFocus({
     void onNotchFocusChanged((focused) => {
       if (
         !focused &&
+        !focusPolicy.current.tempPinned &&
         shouldCollapseOnBlur(focusPolicy.current.mode, focusPolicy.current.clickOutside)
       ) {
         collapse();

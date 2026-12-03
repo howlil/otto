@@ -5,6 +5,10 @@ export async function shellShortcut(shortcut?: string): Promise<string> {
   return invoke("shell_shortcut", { shortcut: shortcut ?? null });
 }
 
+export async function shellHideShortcut(shortcut?: string): Promise<string> {
+  return invoke("shell_hide_shortcut", { shortcut: shortcut ?? null });
+}
+
 export async function onShellToggle(toggle: () => void): Promise<() => void> {
   if (!nativeAvailable) return () => {};
   const { listen } = await import("@tauri-apps/api/event");

@@ -18,7 +18,8 @@ export type AppUpdateState =
 
 export type AppUpdateViewModel = {
   state: AppUpdateState;
-  checkForUpdate: () => Promise<void>;
+  installBlockedReason?: string | null;
+  checkForUpdate: (manual?: boolean) => Promise<void>;
   installUpdate: () => Promise<void>;
 };
 
@@ -28,6 +29,8 @@ export type ShellViewModel = {
   expanded: boolean;
   pinned: boolean;
   pin: () => void;
+  tempPinned?: boolean;
+  toggleTempPin?: () => void;
   eventMotion: string;
   setEventMotion: (motion: string) => void;
   reducedMotion: boolean;
@@ -63,6 +66,16 @@ export type ShellViewModel = {
   setCaptureProtection: (enabled: boolean) => Promise<void>;
   quitSupported: boolean;
   quitOtto: () => Promise<void>;
+  restricted: boolean;
+  restrictedSupported: boolean;
+  restrictedPending: boolean;
+  restrictedError: string | null;
+  enterRestrictedMode: (reason?: string) => Promise<void>;
+  uiHidden?: boolean;
+  uiHideSupported?: boolean;
+  uiHidePending?: boolean;
+  uiHideError?: string | null;
+  hideUiTemporarily?: () => Promise<void>;
   ottoOs: boolean;
   ottoOsDetected: boolean;
   compactCircle: boolean;

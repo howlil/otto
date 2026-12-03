@@ -15,6 +15,7 @@ impl AgentRuntime {
         model: Option<&str>,
         force: bool,
     ) -> Result<ProviderReadiness, String> {
+        self.ensure_not_restricted()?;
         let mut cancelled = self
             .readiness_probes
             .lock()
@@ -90,7 +91,8 @@ impl AgentRuntime {
     }
 
     pub(crate) fn schedule_rate_limits_refresh(&self, provider: ProviderId, cwd: PathBuf) {
-        if !provider.capabilities().async_rate_limits
+        if self.is_restricted()
+            || !provider.capabilities().async_rate_limits
             || !self.readiness_cache.rate_limits_need_refresh(provider)
         {
             return;
@@ -104,12 +106,15 @@ impl AgentRuntime {
             }
         }
         let runtime = self.clone();
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
             let limits = provider.probe_rate_limits(&cwd).await;
             if let Ok(mut inflight) = runtime.rate_limit_probes.lock() {
                 inflight.remove(&provider);
             }
-            if limits.is_empty() {
+            if let Ok(mut tasks) = runtime.rate_limit_tasks.lock() {
+                tasks.remove(&provider);
+            }
+            if runtime.is_restricted() || limits.is_empty() {
                 return;
             }
             runtime
@@ -121,6 +126,11 @@ impl AgentRuntime {
                 }
             });
         });
+        if let Ok(mut tasks) = self.rate_limit_tasks.lock() {
+            if let Some(previous) = tasks.insert(provider, handle) {
+                previous.abort();
+            }
+        }
     }
 
     async fn provider_readiness_resolved(
@@ -130,6 +140,13 @@ impl AgentRuntime {
         model: Option<&str>,
         force: bool,
     ) -> ProviderReadiness {
+        if self.is_restricted() {
+            return ProviderReadiness::new(
+                "unavailable",
+                super::restricted::RESTRICTED_ERROR,
+                "Restore normal mode with explicit authorization first.",
+            );
+        }
         let Some(provider_id) = ProviderId::parse(provider) else {
             return ProviderReadiness::new(
                 "unsupported",
@@ -187,21 +204,18 @@ impl AgentRuntime {
 
     #[cfg(windows)]
     pub(crate) fn begin_capture(&self) -> Result<(u64, CaptureReservation), String> {
-        if matches!(
-            self.snapshot().status,
-            RunPhase::Starting | RunPhase::Streaming | RunPhase::Stopping
-        ) {
-            return Err("Finish or Stop the current answer before capturing.".into());
-        }
+        self.ensure_not_restricted()?;
         let reservation = CaptureReservation::acquire(Arc::clone(&self.capture_in_flight))?;
         let request_id = self.next_capture_id.fetch_add(1, Ordering::Relaxed) + 1;
         mutate(&self.updates, |state| {
             let staged = state.capture.staged.take();
+            let staged_items = std::mem::take(&mut state.capture.staged_items);
             state.capture = CaptureSnapshot {
                 request_id,
                 phase: "preparing".into(),
                 error: None,
                 staged,
+                staged_items,
             };
         });
         Ok((request_id, reservation))
@@ -223,31 +237,24 @@ impl AgentRuntime {
         if state.capture.request_id != request_id || state.capture.phase != "preparing" {
             return Err("Capture request is no longer current.".into());
         }
-        if matches!(
-            state.status,
-            RunPhase::Starting | RunPhase::Streaming | RunPhase::Stopping
-        ) {
-            return Err("Finish or Stop the current answer before capturing.".into());
-        }
         if let Some(reason) = state.provider.capture_unavailable_reason() {
             return Err(reason.into());
         }
-        let auto_send = self.capture_auto_send();
+        let busy = matches!(
+            state.status,
+            RunPhase::Starting | RunPhase::Streaming | RunPhase::Stopping
+        );
+        let auto_send = self.capture_auto_send() && !busy;
         let selected = self.capture_runtime_options(&state);
-        if auto_send {
-            let ready = self
-                .provider_readiness_for(
-                    state.provider.as_str(),
-                    Some(&state.cwd),
-                    selected.model.as_deref(),
-                )
-                .await;
-            if ready.status != "ready" || !ready.image_input {
-                return Err(
-                    "Selected provider or model cannot accept screenshots. Open Agent settings and Retry."
-                        .into(),
-                );
-            }
+        if auto_send
+            && let CacheHit::Fresh(ready) | CacheHit::Stale(ready) =
+                self.cached_readiness_for(state.provider, selected.model.as_deref())
+            && (ready.status != "ready" || !ready.image_input)
+        {
+            return Err(
+                "Selected provider or model cannot accept screenshots. Open Agent settings and Retry."
+                    .into(),
+            );
         }
         mutate(&self.updates, |state| {
             if state.capture.request_id == request_id {
@@ -262,30 +269,56 @@ impl AgentRuntime {
                 return Ok(());
             }
         };
-        if !auto_send {
-            let source = if prompt.contains("screen area") {
-                "region"
-            } else if prompt.contains("scrolling") {
-                "scrollingWindow"
-            } else if prompt.contains("full screen") {
-                "fullScreen"
-            } else {
-                "window"
-            };
+        let source = if prompt.contains("screen area") {
+            "region"
+        } else if prompt.contains("scrolling") {
+            "scrollingWindow"
+        } else if prompt.contains("full screen") {
+            "fullScreen"
+        } else {
+            "window"
+        };
+        let latest_busy = matches!(
+            self.snapshot().status,
+            RunPhase::Starting | RunPhase::Streaming | RunPhase::Stopping
+        );
+        if !auto_send || latest_busy {
             self.stage_captured_image(Some(request_id), source, image);
             return Ok(());
+        }
+        let ready = self
+            .provider_readiness_for(
+                state.provider.as_str(),
+                Some(&state.cwd),
+                selected.model.as_deref(),
+            )
+            .await;
+        if ready.status != "ready" || !ready.image_input {
+            self.stage_captured_image(Some(request_id), source, image);
+            return Err(
+                "Selected provider or model cannot accept screenshots. Open Agent settings and Retry."
+                    .into(),
+            );
         }
         mutate(&self.updates, |state| {
             if state.capture.request_id == request_id {
                 state.capture.phase = "submitting".into();
             }
         });
+        let mode_prompt = self.active_learning_mode().default_capture_prompt(true);
+        let label = super::capture::visual_source_label(source);
         self.ask_with_capture(
-            prompt.into(),
+            mode_prompt.into(),
             state.cwd,
             state.provider.as_str().into(),
             selected,
             Some(image),
+            Some(MessageAttachmentSummary {
+                kind: "image".into(),
+                label: label.into(),
+                preview: format!("{label} · PNG"),
+                ephemeral: true,
+            }),
         )
         .await
         .map(|_| ())
@@ -305,26 +338,12 @@ impl AgentRuntime {
         if state.capture.request_id != request_id || state.capture.phase != "preparing" {
             return Err("Capture request is no longer current.".into());
         }
-        if matches!(
+        let busy = matches!(
             state.status,
             RunPhase::Starting | RunPhase::Streaming | RunPhase::Stopping
-        ) {
-            return Err("Finish or Stop the current answer before capturing.".into());
-        }
-        let auto_send = self.capture_auto_send();
+        );
+        let auto_send = self.capture_auto_send() && !busy;
         let selected = self.capture_runtime_options(&state);
-        if auto_send {
-            let ready = self
-                .provider_readiness_for(
-                    state.provider.as_str(),
-                    Some(&state.cwd),
-                    selected.model.as_deref(),
-                )
-                .await;
-            if ready.status != "ready" {
-                return Err(format!("{} {}", ready.message, ready.recovery));
-            }
-        }
         mutate(&self.updates, |state| {
             if state.capture.request_id == request_id {
                 state.capture.phase = "capturing".into();
@@ -333,17 +352,33 @@ impl AgentRuntime {
         let reservation = Arc::new(_reservation);
         let selected_text =
             capture_text_with_deadline(&reservation, Duration::from_secs(8), capture).await?;
-        if !auto_send {
+        let latest_busy = matches!(
+            self.snapshot().status,
+            RunPhase::Starting | RunPhase::Streaming | RunPhase::Stopping
+        );
+        if !auto_send || latest_busy {
             self.stage_selected_text(Some(request_id), selected_text);
             return Ok(());
+        }
+        let ready = self
+            .provider_readiness_for(
+                state.provider.as_str(),
+                Some(&state.cwd),
+                selected.model.as_deref(),
+            )
+            .await;
+        if ready.status != "ready" {
+            self.stage_selected_text(Some(request_id), selected_text);
+            return Err(format!("{} {}", ready.message, ready.recovery));
         }
         mutate(&self.updates, |state| {
             if state.capture.request_id == request_id {
                 state.capture.phase = "submitting".into();
             }
         });
+        let mode_prompt = self.active_learning_mode().default_capture_prompt(false);
         self.ask_with_selected_text(
-            "Answer the clearest question or task in the selected text.".into(),
+            mode_prompt.into(),
             state.cwd,
             state.provider.as_str().into(),
             selected,

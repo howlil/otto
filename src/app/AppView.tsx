@@ -1,9 +1,14 @@
-import type { CSSProperties } from "react";
-import { ShellFrame, SurfaceError, surfaceOpacityPercent } from "../features/shell";
-import type { RefObject } from "react";
+import type { CSSProperties, PointerEvent, RefObject } from "react";
+import {
+  PanelResizeHandles,
+  ShellFrame,
+  SurfaceError,
+  surfaceOpacityPercent,
+} from "../features/shell";
 import type {
   AppUpdateViewModel,
   RecoveryFrame,
+  ResizeEdge,
   ShellViewModel,
   SurfaceSize,
 } from "../features/shell";
@@ -56,6 +61,8 @@ export function ShellView({
   anchor,
   recovery,
   onRetrySurface,
+  onStartResize,
+  onResetSize,
   sizingHost,
 }: {
   sizingHost?: NotchHost | null;
@@ -74,6 +81,8 @@ export function ShellView({
   anchor?: HostAnchor;
   recovery?: RecoveryFrame | null;
   onRetrySurface?: () => void;
+  onStartResize?: (edge: ResizeEdge, event: PointerEvent<HTMLElement>) => void;
+  onResetSize?: () => void;
 }) {
   const attached = placement === "attached";
   const compactRadius =
@@ -125,6 +134,12 @@ export function ShellView({
           />
           <SurfaceError message={surfaceError} expanded={shell.expanded} onRetry={onRetrySurface} />
         </div>
+        <PanelResizeHandles
+          expanded={shell.expanded}
+          anchor={attached ? undefined : anchor}
+          onStartResize={onStartResize}
+          onResetSize={onResetSize}
+        />
       </main>
     </ShellFrame>
   );

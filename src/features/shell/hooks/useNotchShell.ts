@@ -3,8 +3,10 @@ import { nativeAvailable } from "../../../platform/tauri/runtime";
 import { useShellInteraction } from "./useShellInteraction";
 import { useShellPlacement, type PlacementStatus } from "./useShellPlacement";
 import { useShellPreferences } from "./useShellPreferences";
+import { useLifecycle } from "./useLifecycle";
 import { useOttoOs, useOttoOsDock } from "./useOttoOs";
 import { useShellShortcut } from "./useShellShortcut";
+import { useUiVisibility } from "./useUiVisibility";
 import { surfaceOpacityPercent, type PanelPosition } from "../model/preferences";
 import type { ShellViewModel } from "../model/view-model";
 
@@ -49,7 +51,10 @@ export function useNotchShell(options?: { onDragEnd?: (position: PanelPosition) 
     surfaceKey: placement.placement.applied,
     onDragEnd: options?.onDragEnd,
   });
+  const lifecycle = useLifecycle(interaction.collapse);
+  const visibility = useUiVisibility(interaction.collapse);
   useShellShortcut(() => {
+    if (lifecycle.restricted || visibility.uiHidden) return;
     if (interaction.expanded) interaction.dismiss();
     else interaction.open(interaction.page);
   });
@@ -70,6 +75,16 @@ export function useNotchShell(options?: { onDragEnd?: (position: PanelPosition) 
   return {
     ...interaction,
     ...preferences,
+    restricted: lifecycle.restricted,
+    restrictedSupported: lifecycle.restrictedSupported,
+    restrictedPending: lifecycle.restrictedPending,
+    restrictedError: lifecycle.restrictedError,
+    enterRestrictedMode: lifecycle.enterRestrictedMode,
+    uiHidden: visibility.uiHidden,
+    uiHideSupported: visibility.uiHideSupported,
+    uiHidePending: visibility.uiHidePending,
+    uiHideError: visibility.uiHideError,
+    hideUiTemporarily: visibility.hideUiTemporarily,
     ottoOs,
     ottoOsDetected,
     compactCircle,

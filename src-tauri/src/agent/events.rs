@@ -293,7 +293,7 @@ fn reduce(state: &mut Snapshot, event: AgentEvent) -> bool {
             state.pending_permission = None;
             if state.status == RunPhase::Stopping {
                 state.status = RunPhase::Stopped;
-                state.capture = CaptureSnapshot::default();
+                reset_capture_phase(&mut state.capture);
                 state.queued_followup = None;
                 mark_turn_finished(state, run_id);
                 return true;
@@ -307,7 +307,7 @@ fn reduce(state: &mut Snapshot, event: AgentEvent) -> bool {
                 state.queued_followup = None;
                 state.error = Some("Provider finished without an answer.".into());
             }
-            state.capture = CaptureSnapshot::default();
+            reset_capture_phase(&mut state.capture);
         }
         AgentEvent::Failed { run_id, message }
             if state.run_id == run_id
@@ -324,7 +324,7 @@ fn reduce(state: &mut Snapshot, event: AgentEvent) -> bool {
             }
             state.pending_permission = None;
             state.queued_followup = None;
-            state.capture = CaptureSnapshot::default();
+            reset_capture_phase(&mut state.capture);
         }
         AgentEvent::Stopped { run_id }
             if state.run_id == run_id
@@ -336,12 +336,24 @@ fn reduce(state: &mut Snapshot, event: AgentEvent) -> bool {
             state.status = RunPhase::Stopped;
             state.pending_permission = None;
             state.queued_followup = None;
-            state.capture = CaptureSnapshot::default();
+            reset_capture_phase(&mut state.capture);
             mark_turn_finished(state, run_id);
         }
         _ => return false,
     }
     true
+}
+
+fn reset_capture_phase(capture: &mut CaptureSnapshot) {
+    if capture.phase == "analyzing" || capture.phase == "submitting" {
+        let staged = capture.staged.take();
+        let staged_items = std::mem::take(&mut capture.staged_items);
+        *capture = CaptureSnapshot {
+            staged,
+            staged_items,
+            ..CaptureSnapshot::default()
+        };
+    }
 }
 
 fn mark_first_token(state: &mut Snapshot, run_id: u64) {
@@ -406,6 +418,8 @@ mod tests {
             usage: None,
             rate_limits: Vec::new(),
             messages: Vec::new(),
+            turn_attachments: Default::default(),
+            continuity: None,
             activity: Vec::new(),
             capture: CaptureSnapshot::default(),
             queued_followup: None,

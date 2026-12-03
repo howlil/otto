@@ -4,6 +4,7 @@ const DELIVERY_CHOICES: ReadonlyArray<{
   key: string;
   autoSend: boolean;
   label: string;
+  caption: string;
   icon: IconName;
   hint: string;
 }> = [
@@ -11,6 +12,7 @@ const DELIVERY_CHOICES: ReadonlyArray<{
     key: "stage",
     autoSend: false,
     label: "Stage in composer",
+    caption: "Add a question first",
     icon: "messageSquare",
     hint: "Attach to composer so you can add a question first",
   },
@@ -18,6 +20,7 @@ const DELIVERY_CHOICES: ReadonlyArray<{
     key: "instant",
     autoSend: true,
     label: "Instant auto-send",
+    caption: "Send straight to Otto",
     icon: "zap",
     hint: "Send straight to Otto after capture",
   },
@@ -50,7 +53,7 @@ export function CaptureDeliveryPicker({
             data-active-key={option.key}
             onClick={() => onChange(option.autoSend)}
             className={[
-              "relative z-[1] flex h-11 min-w-0 items-center gap-2.5 rounded-otto-card border px-2.5 text-left transition-[background,border-color] duration-[var(--otto-selection-duration)] ease-otto focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-otto-input-selected disabled:opacity-45",
+              "relative z-[1] flex min-h-12 min-w-0 items-center gap-2.5 rounded-otto-card border px-2.5 py-1.5 text-left transition-[background,border-color] duration-[var(--otto-selection-duration)] ease-otto focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-otto-input-selected disabled:opacity-45",
               selected
                 ? "border-transparent bg-transparent text-otto-text"
                 : "border-otto-line bg-otto-control text-otto-text-secondary hover:border-otto-line-hover hover:bg-otto-control-hover hover:text-otto-text",
@@ -65,9 +68,18 @@ export function CaptureDeliveryPicker({
             >
               <Icon name={option.icon} size={15} />
             </span>
-            <Text as="span" variant="label" className="min-w-0 flex-1 truncate">
-              {option.label}
-            </Text>
+            <span className="min-w-0 flex-1">
+              <Text as="span" variant="label" className="block truncate">
+                {option.label}
+              </Text>
+              <Text
+                as="span"
+                variant="meta"
+                className="mt-0.5 block truncate text-otto-text-tertiary"
+              >
+                {option.caption}
+              </Text>
+            </span>
             {selected && (
               <span className="flex size-4 shrink-0 items-center justify-center rounded-full bg-otto-invert-bg text-otto-invert-text">
                 <Icon name="check" size={10} />

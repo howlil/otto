@@ -1,16 +1,19 @@
 import { useEffect, useRef, useState } from "react";
-import { shellShortcut } from "../../../platform/tauri/shell-shortcut";
 import { nativeAvailable } from "../../../platform/tauri/runtime";
+import { shellHideShortcut, shellShortcut } from "../../../platform/tauri/shell-shortcut";
 
-export function useShortcutControls() {
+function useShortcutControl(invokeShortcut: (value?: string) => Promise<string>) {
   const [shortcut, setShortcut] = useState("");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
+  const invokeRef = useRef(invokeShortcut);
+  invokeRef.current = invokeShortcut;
   useEffect(() => {
     let active = true;
     if (nativeAvailable)
-      void shellShortcut()
+      void invokeRef
+        .current()
         .then((value) => {
           if (!active) return;
           const next = typeof value === "string" ? value : "";
@@ -30,7 +33,7 @@ export function useShortcutControls() {
     setBusy(true);
     setMessage("");
     try {
-      const saved = await shellShortcut(next ?? shortcut);
+      const saved = await invokeRef.current(next ?? shortcut);
       setShortcut(typeof saved === "string" ? saved : "");
     } catch (error) {
       setMessage(String(error));
@@ -40,4 +43,12 @@ export function useShortcutControls() {
     }
   };
   return { shortcut, setShortcut, message, busy, save, available: nativeAvailable };
+}
+
+export function useShortcutControls() {
+  return useShortcutControl(shellShortcut);
+}
+
+export function useHideShortcutControls() {
+  return useShortcutControl(shellHideShortcut);
 }

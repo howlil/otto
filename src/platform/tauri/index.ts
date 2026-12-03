@@ -3,6 +3,7 @@ export * from "./agent-controls";
 export * from "./agent-guidance";
 export * from "./capture";
 export * from "./capture-staged";
+export * from "./lifecycle";
 export * from "./overlay";
 export * from "./runtime";
 export * from "./shell";

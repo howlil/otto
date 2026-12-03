@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { ShellView } from "./AppView";
+import { useAppAgentEffects } from "./useAppAgentEffects";
 import { resolveAgentSurface, useAgent } from "../features/agent";
 import {
   morphDuration,
@@ -11,35 +12,43 @@ import {
   useIdleMemoryMode,
   useNotchShell,
   useNotchSurfaceSync,
+  usePanelResize,
   type HostSettleRequest,
   type PanelPosition,
+  type PanelSize,
 } from "../features/shell";
 import type { NotchPlacement } from "../platform/tauri";
-
-function motionCue(status: string): string | null {
-  switch (status) {
-    case "completed":
-      return "otto-completed";
-    case "failed":
-      return "otto-failed";
-    default:
-      return null;
-  }
-}
 
 export default function App() {
   const dragEndRef = useRef<(position: PanelPosition) => void>(() => {});
   const onDragEnd = useCallback((position: PanelPosition) => dragEndRef.current(position), []);
   const shell = useNotchShell({ onDragEnd });
-  const agent = useAgent(shell.expanded && shell.isAgent, shell.pinned && shell.isAgent);
+  const agent = useAgent(
+    shell.expanded && shell.isAgent,
+    shell.pinned && shell.isAgent,
+    shell.expanded,
+  );
   const [surfaceError, setSurfaceError] = useState<string | null>(null);
   const [contentHeights, setContentHeights] = useState<Record<string, number>>({});
   const [pendingSettle, setPendingSettle] = useState<HostSettleRequest | null>(null);
   const appUpdate = useAppUpdate(
     shell.expanded && shell.page === "settings" && shell.settingsTab === "general",
+    shell.restricted,
+    agent.busy || agent.captureBusy,
   );
-  useIdleMemoryMode(shell.expanded || agent.busy || agent.captureBusy);
+  useIdleMemoryMode(shell.expanded || agent.busy || agent.captureBusy, undefined, shell.restricted);
   const { page, expanded, prefs, reducedMotion, setEventMotion } = shell;
+  const onCommitPanelSize = useCallback(
+    (panelSize: PanelSize | null) => shell.change({ panelSize }),
+    [shell.change],
+  );
+  const resize = usePanelResize({
+    expanded,
+    pinned: shell.pinned,
+    pin: shell.pin,
+    panelSize: prefs.panelSize,
+    onCommitSize: onCommitPanelSize,
+  });
   const onContentMeasured = useCallback(
     (height: number) =>
       setContentHeights((current) => updateMeasuredHeights(current, page, height)),
@@ -51,7 +60,6 @@ export default function App() {
     agentSurface: resolveAgentSurface(agent.snapshot, agent.installed, agent.error),
     compactCircle: shell.compactCircle,
   });
-
   const measuredHeight =
     expanded && (page === "agent" || page === "settings") ? contentHeights[page] : undefined;
   const requestedShape = notchShape(
@@ -92,6 +100,8 @@ export default function App() {
     positionReset: shell.positionReset,
     dockWithOttoOs: prefs.dockWithOttoOs,
     compactCircle: shell.compactCircle,
+    panelSize: resize.activePanelSize,
+    resizing: resize.resizing,
     settle: pendingSettle,
     measuredHeight,
     reducedMotion,
@@ -102,6 +112,7 @@ export default function App() {
     onMoved: onPanelMoved,
     onSettled: shell.setPanelPosition,
   });
+  resize.syncGeometry(surfaceSize, surfaceAnchor);
 
   dragEndRef.current = (position: PanelPosition) => {
     const rect = stageRef.current?.getBoundingClientRect();
@@ -122,29 +133,15 @@ export default function App() {
     }));
   };
 
-  const lastStatus = useRef(agent.snapshot.status);
-  useEffect(() => {
-    const previous = lastStatus.current;
-    const current = agent.snapshot.status;
-    lastStatus.current = current;
-    if (previous === current) return;
-    setEventMotion("");
-    const cue = motionCue(current);
-    if (!cue) return;
-    setEventMotion(cue);
-    const timer = setTimeout(() => setEventMotion(""), 460);
-    return () => clearTimeout(timer);
-  }, [agent.snapshot.status, setEventMotion]);
-
-  const lastStagedId = useRef<number | null>(agent.snapshot.capture.staged?.id ?? null);
-  useEffect(() => {
-    const nextId = agent.snapshot.capture.staged?.id ?? null;
-    const previousId = lastStagedId.current;
-    lastStagedId.current = nextId;
-    if (nextId !== null && nextId !== previousId && !expanded) {
-      shell.open("agent", true);
-    }
-  }, [agent.snapshot.capture.staged?.id, expanded, shell.open]);
+  const openAgent = useCallback(() => shell.open("agent", true), [shell.open]);
+  useAppAgentEffects({
+    status: agent.snapshot.status,
+    stagedId: agent.snapshot.capture.staged?.id ?? null,
+    expanded,
+    page,
+    setEventMotion,
+    openAgent,
+  });
 
   return (
     <ShellView
@@ -166,6 +163,8 @@ export default function App() {
       morphMs={morphMs}
       stageRef={stageRef}
       onContentMeasured={onContentMeasured}
+      onStartResize={resize.startResize}
+      onResetSize={resize.resetSize}
       appUpdate={appUpdate}
     />
   );
