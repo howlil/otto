@@ -1,0 +1,11 @@
+{
+  "version": "1.6.0",
+  "notes": "Otto 1.6.0",
+  "pub_date": "2026-12-03T08:12:36.7094124Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUeW91d1JMVTJGSUtHcWwvRnpOb2F6VU9tSlM2V3RCZngrajc0ay9STzhpWk9oN1ovTnpXZW4ySzY3TUplZjJaNTFkNmlEdkNwRzZhb21laUJzVnNLeW4zT01mMVp3dUFzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2Mjg1NTU2CWZpbGU6T3R0b18xLjYuMF94NjQtc2V0dXAuZXhlCXZlcnNpb246MS42LjAKckltblNkeVQ0VHNmMVVIWk1CM0ROYU9BZHAxOWtpdU9oaE1UaUpxcERKUnJ3VHBITFN1b0FvNWxnZk1HNzhESFlHQTlDTjlTMXczT1lrOWRyVG9rRHc9PQo=",
+      "url": "https://github.com/howlil/otto/releases/download/v1.6.0/Otto_1.6.0_x64-setup.exe"
+    }
+  }
+}
